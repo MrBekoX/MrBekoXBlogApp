@@ -400,34 +400,50 @@ export function IdeTerminal({ onClose }: IdeTerminalProps) {
   };
 
   return (
-    <div className="h-52 flex flex-col border-t border-ide-border bg-ide-bg shrink-0 font-mono text-xs" data-testid="ide-terminal">
-      <div className="h-7 bg-ide-sidebar border-b border-ide-border flex items-center justify-between px-3 shrink-0">
-        <div className="flex items-center gap-3">
-          <span className="text-[10px] text-gray-500 uppercase tracking-widest">Terminal</span>
-          <span className="text-[10px] bg-ide-bg border border-ide-border/60 px-2 py-0.5 rounded text-ide-primary">
+    <div
+      className="h-[min(13rem,38dvh)] sm:h-52 flex flex-col border-t border-ide-border bg-ide-bg shrink-0 font-mono text-xs"
+      data-testid="ide-terminal"
+    >
+      <div className="h-8 sm:h-7 bg-ide-sidebar border-b border-ide-border flex items-center justify-between px-2 sm:px-3 shrink-0 gap-2">
+        <div className="flex items-center gap-2 sm:gap-3 min-w-0">
+          <span className="text-[10px] text-gray-500 uppercase tracking-widest shrink-0">Terminal</span>
+          <span className="text-[10px] bg-ide-bg border border-ide-border/60 px-2 py-0.5 rounded text-ide-primary truncate">
             terminal.sh
           </span>
         </div>
-        <div className="flex items-center gap-1">
+        <div className="flex items-center gap-0.5 shrink-0">
+          <button
+            type="button"
+            onMouseDown={(e) => e.preventDefault()}
+            onPointerDown={(e) => e.preventDefault()}
+            onClick={() => {
+              void handleTabComplete().finally(() => inputRef.current?.focus());
+            }}
+            title="Tab tamamla"
+            className="sm:hidden min-w-10 min-h-8 px-2 text-[10px] uppercase tracking-wide text-ide-primary border border-ide-primary/40 rounded hover:bg-ide-primary/10"
+            data-testid="terminal-tab-complete"
+          >
+            Tab
+          </button>
           <button
             onClick={() => setOutput([])}
             title="Temizle"
-            className="p-1 text-gray-600 hover:text-gray-400 transition-colors"
+            className="min-w-9 min-h-9 sm:min-w-0 sm:min-h-0 sm:p-1 flex items-center justify-center text-gray-600 hover:text-gray-400 transition-colors"
           >
-            <Minus className="w-3 h-3" />
+            <Minus className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
           </button>
           <button
             onClick={onClose}
             title="Kapat"
-            className="p-1 text-gray-600 hover:text-red-400 transition-colors"
+            className="min-w-9 min-h-9 sm:min-w-0 sm:min-h-0 sm:p-1 flex items-center justify-center text-gray-600 hover:text-red-400 transition-colors"
           >
-            <X className="w-3 h-3" />
+            <X className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
           </button>
         </div>
       </div>
 
       <div
-        className="flex-1 overflow-y-auto ide-scrollbar px-3 py-2 space-y-0.5 cursor-text"
+        className="flex-1 overflow-y-auto overflow-x-hidden ide-scrollbar px-3 py-2 space-y-0.5 cursor-text"
         onClick={() => inputRef.current?.focus()}
       >
         {output.map((l) => {
@@ -447,7 +463,7 @@ export function IdeTerminal({ onClose }: IdeTerminalProps) {
                   href={l.href}
                   target={l.href.startsWith('http') ? '_blank' : undefined}
                   rel="noopener noreferrer"
-                  className={`${base} hover:underline hover:text-white cursor-pointer block whitespace-pre`}
+                  className={`${base} hover:underline hover:text-white cursor-pointer block whitespace-pre-wrap break-words`}
                   onClick={(e) => {
                     if (!l.href!.startsWith('http')) {
                       e.preventDefault();
@@ -462,14 +478,14 @@ export function IdeTerminal({ onClose }: IdeTerminalProps) {
           }
 
           return (
-            <div key={l.id} className={`${base} whitespace-pre leading-relaxed`}>
+            <div key={l.id} className={`${base} whitespace-pre-wrap break-words leading-relaxed`}>
               {l.text}
             </div>
           );
         })}
 
         <div className="flex items-center gap-1.5 pt-0.5">
-          <span className="text-ide-primary shrink-0">$</span>
+          <span className="text-ide-primary shrink-0 text-base sm:text-xs">$</span>
           <input
             ref={inputRef}
             value={input}
@@ -477,9 +493,10 @@ export function IdeTerminal({ onClose }: IdeTerminalProps) {
             onKeyDown={handleKeyDown}
             disabled={isFetching}
             placeholder={isFetching ? 'bekleniyor...' : ''}
-            className="flex-1 bg-transparent text-white outline-none placeholder:text-gray-700 caret-ide-primary"
+            className="flex-1 min-w-0 bg-transparent text-white outline-none placeholder:text-gray-700 caret-ide-primary text-base sm:text-xs"
             autoComplete="off"
             spellCheck={false}
+            enterKeyHint="go"
           />
         </div>
 

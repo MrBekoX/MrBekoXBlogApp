@@ -31,17 +31,7 @@ export function MobileSidebarRight({ children }: MobileSidebarRightProps) {
     return () => document.removeEventListener('keydown', handleEscape);
   }, [rightSidebarOpen, closeRightSidebar]);
 
-  // Prevent body scroll when open
-  useEffect(() => {
-    if (rightSidebarOpen) {
-      document.body.style.overflow = 'hidden';
-    } else {
-      document.body.style.overflow = '';
-    }
-    return () => {
-      document.body.style.overflow = '';
-    };
-  }, [rightSidebarOpen]);
+  // IDE layout zaten html/body overflow:hidden tutar; burada sıfırlama.
 
   return (
     <>
@@ -61,13 +51,13 @@ export function MobileSidebarRight({ children }: MobileSidebarRightProps) {
 
           {/* Drawer */}
           <div
-            className="absolute right-0 top-0 h-full w-72 bg-ide-sidebar shadow-2xl"
+            className="absolute right-0 top-0 h-full w-[min(18rem,92vw)] max-w-72 bg-ide-sidebar shadow-2xl"
             style={{ animation: 'slideInRight 0.3s ease-out' }}
           >
-            {/* Close button */}
+            {/* Close button — sol üst; header metni pl-12 ile kaçınır */}
             <button
               onClick={closeRightSidebar}
-              className="absolute top-3 left-3 p-1.5 hover:bg-white/10 rounded transition-colors z-10"
+              className="absolute top-2 left-2 min-w-10 min-h-10 flex items-center justify-center hover:bg-white/10 rounded transition-colors z-10"
               aria-label="Close sidebar"
             >
               <X className="w-4 h-4 text-gray-400" />

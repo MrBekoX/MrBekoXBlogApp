@@ -6,6 +6,7 @@ import { Github, Linkedin } from 'lucide-react';
 import { scrollElementIntoNearestScroller } from '@/lib/find-scroll-parent';
 import { GITHUB_URL, LINKEDIN_URL } from '@/lib/site-config';
 import { useIdeReadingStore } from '@/stores/ide-reading-store';
+import { useSidebar } from './ide-sidebar-context';
 import type { Tag } from '@/types';
 
 const TAG_COLORS = [
@@ -32,6 +33,7 @@ export function IdeInspectorClient({ tags }: IdeInspectorClientProps) {
   const wordCount = useIdeReadingStore((s) => s.wordCount);
   const title = useIdeReadingStore((s) => s.title);
   const setActiveHeading = useIdeReadingStore((s) => s.setActiveHeading);
+  const { closeRightSidebar } = useSidebar();
 
   const jumpToHeading = (headingId: string) => (event: MouseEvent<HTMLAnchorElement>) => {
     event.preventDefault();
@@ -42,6 +44,10 @@ export function IdeInspectorClient({ tags }: IdeInspectorClientProps) {
     if (typeof window !== 'undefined' && window.history.replaceState) {
       const path = `${window.location.pathname}${window.location.search}`;
       window.history.replaceState(null, '', `${path}#${headingId}`);
+    }
+    // Mobil drawer makaleyi kapatmasın — Outline tıklanınca paneli kapat.
+    if (typeof window !== 'undefined' && window.matchMedia('(max-width: 1023px)').matches) {
+      closeRightSidebar();
     }
   };
 
@@ -54,8 +60,8 @@ export function IdeInspectorClient({ tags }: IdeInspectorClientProps) {
   const showOutline = mode === 'post' && headings.length > 0;
 
   return (
-    <aside className="w-72 bg-ide-sidebar border-l border-ide-border flex flex-col shrink-0 h-full">
-      <div className="p-3 uppercase text-[10px] font-bold tracking-widest text-gray-500 border-b border-ide-border/50 font-mono">
+    <aside className="w-full max-w-72 lg:w-72 bg-ide-sidebar border-l border-ide-border flex flex-col shrink-0 h-full">
+      <div className="p-3 pl-12 lg:pl-3 uppercase text-[10px] font-bold tracking-widest text-gray-500 border-b border-ide-border/50 font-mono">
         Inspector &amp; Info
       </div>
 

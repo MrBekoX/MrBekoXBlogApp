@@ -1,5 +1,6 @@
 'use client';
 
+import { useEffect, useRef, type MouseEvent } from 'react';
 import { usePathname, useRouter } from 'next/navigation';
 import { FileText, Terminal, X } from 'lucide-react';
 import { getTabLabel } from '@/lib/ide-tab-label';
@@ -15,6 +16,9 @@ export function IdeTabBar({ isTerminalOpen = false, onTerminalToggle }: IdeTabBa
   const router = useRouter();
   const tabs = useIdeTabsStore((s) => s.tabs);
   const closeTab = useIdeTabsStore((s) => s.closeTab);
+  const scrollerRef = useRef<HTMLDivElement>(null);
+  const activeTabRef = useRef<HTMLDivElement>(null);
+  const terminalTabRef = useRef<HTMLButtonElement>(null);
   const activeLabel = getTabLabel(pathname);
 
   const visibleTabs =
@@ -24,7 +28,12 @@ export function IdeTabBar({ isTerminalOpen = false, onTerminalToggle }: IdeTabBa
         ? [{ href: pathname, label: activeLabel }]
         : [];
 
-  const handleClose = (event: React.MouseEvent, href: string) => {
+  useEffect(() => {
+    const target = isTerminalOpen ? terminalTabRef.current : activeTabRef.current;
+    target?.scrollIntoView({ inline: 'nearest', block: 'nearest', behavior: 'smooth' });
+  }, [pathname, isTerminalOpen, visibleTabs.length]);
+
+  const handleClose = (event: MouseEvent, href: string) => {
     event.preventDefault();
     event.stopPropagation();
     const nextHref = closeTab(href);
@@ -35,7 +44,8 @@ export function IdeTabBar({ isTerminalOpen = false, onTerminalToggle }: IdeTabBa
 
   return (
     <div
-      className="flex bg-ide-sidebar h-9 border-b border-ide-border items-center shrink-0 overflow-x-auto ide-scrollbar"
+      ref={scrollerRef}
+      className="flex bg-ide-sidebar h-9 border-b border-ide-border items-center shrink-0 overflow-x-auto ide-scrollbar overscroll-x-contain"
       data-testid="ide-tab-bar"
     >
       {visibleTabs.map((tab) => {
@@ -43,7 +53,8 @@ export function IdeTabBar({ isTerminalOpen = false, onTerminalToggle }: IdeTabBa
         return (
           <div
             key={tab.href}
-            className={`group flex items-center h-full border-r border-ide-border font-mono ${
+            ref={active ? activeTabRef : undefined}
+            className={`group flex items-center h-full border-r border-ide-border font-mono shrink-0 ${
               active
                 ? 'bg-ide-bg text-gray-300 border-t-2 border-t-ide-primary'
                 : 'text-gray-500 opacity-70 hover:opacity-100 hover:text-gray-300'
@@ -52,7 +63,7 @@ export function IdeTabBar({ isTerminalOpen = false, onTerminalToggle }: IdeTabBa
             <button
               type="button"
               onClick={() => router.push(tab.href)}
-              className="h-full px-3 flex items-center gap-2 text-xs max-w-[200px]"
+              className="h-full px-2.5 sm:px-3 flex items-center gap-1.5 sm:gap-2 text-xs max-w-[140px] sm:max-w-[200px]"
               title={tab.label}
             >
               <FileText
@@ -64,11 +75,15 @@ export function IdeTabBar({ isTerminalOpen = false, onTerminalToggle }: IdeTabBa
               <button
                 type="button"
                 onClick={(event) => handleClose(event, tab.href)}
-                className="pr-2 pl-0.5 py-1 text-gray-600 hover:text-red-400 opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity"
+                className={`min-w-9 min-h-9 sm:min-w-0 sm:min-h-0 sm:pr-2 sm:pl-0.5 sm:py-1 flex items-center justify-center text-gray-500 hover:text-red-400 transition-opacity ${
+                  active
+                    ? 'opacity-100'
+                    : 'opacity-100 [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover:opacity-100 focus:opacity-100'
+                }`}
                 aria-label={`${tab.label} sekmesini kapat`}
                 title="Kapat"
               >
-                <X className="w-3 h-3" />
+                <X className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
               </button>
             )}
           </div>
@@ -76,8 +91,9 @@ export function IdeTabBar({ isTerminalOpen = false, onTerminalToggle }: IdeTabBa
       })}
 
       <button
+        ref={terminalTabRef}
         onClick={onTerminalToggle}
-        className={`px-4 flex items-center text-xs gap-2 transition-all border-r border-ide-border h-full font-mono shrink-0 ${
+        className={`px-3 sm:px-4 flex items-center text-xs gap-1.5 sm:gap-2 transition-all border-r border-ide-border h-full font-mono shrink-0 ${
           isTerminalOpen
             ? 'bg-ide-bg text-ide-primary border-t-2 border-t-ide-primary'
             : 'text-gray-500 opacity-60 hover:opacity-100 hover:text-gray-300'

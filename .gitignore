@@ -34,6 +34,7 @@ deploy/*
 !deploy/deploy.sh
 !deploy/deploy-to-hub.ps1
 !deploy/README.md
+!deploy/compose.no-agent.yml
 !deploy/VALIDATION.md
 !deploy/PRODUCTION_DEPLOYMENT.md
 !deploy/QUICK_DEPLOY.md

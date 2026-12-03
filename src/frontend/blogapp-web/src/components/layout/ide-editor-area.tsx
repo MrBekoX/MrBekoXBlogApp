@@ -19,7 +19,7 @@ export function IdeEditorArea({ children }: IdeEditorAreaProps) {
       />
 
       {/* Scrollable content */}
-      <div className="flex-1 overflow-y-auto ide-scrollbar p-6 md:p-10 min-h-0">
+      <div className="flex-1 overflow-y-auto ide-scrollbar p-4 sm:p-6 md:p-10 min-h-0">
         {children}
       </div>
 

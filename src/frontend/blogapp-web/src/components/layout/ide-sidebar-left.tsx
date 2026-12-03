@@ -20,9 +20,9 @@ export async function IdeSidebarLeft() {
   const posts = postsData?.items || [];
 
   return (
-    <aside className="w-64 bg-ide-sidebar border-r border-ide-border flex flex-col shrink-0 h-full">
-      {/* Explorer header */}
-      <div className="p-3 uppercase text-[10px] font-bold tracking-widest text-gray-500 border-b border-ide-border/50 font-mono">
+    <aside className="w-full max-w-64 lg:w-64 bg-ide-sidebar border-r border-ide-border flex flex-col shrink-0 h-full">
+      {/* Explorer header — mobilde sağ üst kapatma butonu için pr */}
+      <div className="p-3 pr-12 lg:pr-3 uppercase text-[10px] font-bold tracking-widest text-gray-500 border-b border-ide-border/50 font-mono">
         Explorer
       </div>
 

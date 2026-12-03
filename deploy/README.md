@@ -13,12 +13,19 @@ Read [PRODUCTION_DEPLOYMENT.md](PRODUCTION_DEPLOYMENT.md) for the EC2 runbook an
 To run frontend + backend + infra without starting the Python AI agent:
 
 ```bash
+# Yerel stack
 cd docker
 docker compose -f docker-compose.yml -f ../deploy/compose.no-agent.yml up -d
+
+# Production compose
+cd deploy
+docker compose -f docker-compose.prod.yml -f compose.no-agent.yml up -d
 ```
 
 `compose.no-agent.yml` puts `ai-agent` and `agent-migrate` behind the `agent`
 Compose profile so they stay off unless you explicitly enable that profile.
+It also marks nginx's `ai-agent` dependency as `required: false` so the edge
+proxy can start when the agent profile is inactive.
 
 ## Runtime behavior
 

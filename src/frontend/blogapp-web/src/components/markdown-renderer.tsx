@@ -10,6 +10,7 @@ import { Copy, Check } from "lucide-react";
 import { MermaidDiagram } from "@/components/mermaid-diagram";
 import { readMermaidChart } from "@/components/mermaid-source";
 import { sanitizeUrl } from "@/lib/safe-url";
+import { rehypeHeadingIds } from "@/lib/rehype-heading-ids";
 
 function ArticlePre({
   children,
@@ -105,9 +106,37 @@ export function MarkdownRenderer({
       {/* --- İçerik Alanı --- */}
       <div className={`prose dark:prose-invert max-w-none prose-headings:font-serif prose-p:font-serif prose-a:text-blue-600 ${proseClasses[proseSize]}`}>
         <ReactMarkdown
-          remarkPlugins={[remarkGfm, remarkUnwrapImages]} // ✅ Eklendi: remarkUnwrapImages
+          remarkPlugins={[remarkGfm, remarkUnwrapImages]}
+          rehypePlugins={[rehypeHeadingIds]}
           components={{
             pre: ArticlePre,
+            h1: ({ children, ...props }) => {
+              const { node: _node, ...rest } = props as typeof props & { node?: unknown };
+              void _node;
+              return (
+                <h1 className="scroll-mt-6" {...rest}>
+                  {children}
+                </h1>
+              );
+            },
+            h2: ({ children, ...props }) => {
+              const { node: _node, ...rest } = props as typeof props & { node?: unknown };
+              void _node;
+              return (
+                <h2 className="scroll-mt-6" {...rest}>
+                  {children}
+                </h2>
+              );
+            },
+            h3: ({ children, ...props }) => {
+              const { node: _node, ...rest } = props as typeof props & { node?: unknown };
+              void _node;
+              return (
+                <h3 className="scroll-mt-6" {...rest}>
+                  {children}
+                </h3>
+              );
+            },
             // Syntax Highlighting + Copy Button Entegrasyonu
             code: (props) => {
               const { inline, className, children } = props as {

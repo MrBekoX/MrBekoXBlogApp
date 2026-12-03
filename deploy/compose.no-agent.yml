@@ -1,0 +1,22 @@
+# AI Agent worker olmadan stack çalıştırma override'ı.
+#
+# Yerel (docker/ dizininden):
+#   docker compose -f docker-compose.yml -f ../deploy/compose.no-agent.yml up -d
+#
+# Production (deploy/ dizininden):
+#   docker compose -f docker-compose.prod.yml -f compose.no-agent.yml up -d
+#
+# Bu override ai-agent ve agent-migrate servislerini `agent` profile arkasına alır
+# ve nginx'in agent sağlığına zorunlu bağımlılığını kaldırır.
+# Frontend + backend + infra ayakta kalır; agent uçları deploy edilmez.
+
+services:
+  ai-agent:
+    profiles: ["agent"]
+  agent-migrate:
+    profiles: ["agent"]
+  nginx:
+    depends_on:
+      ai-agent:
+        condition: service_healthy
+        required: false

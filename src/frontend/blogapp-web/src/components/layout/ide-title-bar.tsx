@@ -13,7 +13,7 @@ export function IdeTitleBar() {
         {/* Mobile left sidebar toggle */}
         <button
           onClick={toggleLeftSidebar}
-          className="lg:hidden p-1.5 hover:bg-white/10 rounded transition-colors"
+          className="lg:hidden min-w-10 min-h-10 flex items-center justify-center hover:bg-white/10 rounded transition-colors"
           aria-label={leftSidebarOpen ? 'Close left sidebar' : 'Open left sidebar'}
         >
           {leftSidebarOpen ? (
@@ -39,7 +39,7 @@ export function IdeTitleBar() {
         {/* Mobile right sidebar toggle */}
         <button
           onClick={toggleRightSidebar}
-          className="lg:hidden p-1.5 hover:bg-white/10 rounded transition-colors"
+          className="lg:hidden min-w-10 min-h-10 flex items-center justify-center hover:bg-white/10 rounded transition-colors"
           aria-label={rightSidebarOpen ? 'Close right sidebar' : 'Open right sidebar'}
         >
           {rightSidebarOpen ? (

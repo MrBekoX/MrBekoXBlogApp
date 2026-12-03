@@ -5,6 +5,11 @@ import { useRouter } from 'next/navigation';
 import { X, Minus } from 'lucide-react';
 import { API_BASE_URL } from '@/lib/env.client';
 import { GITHUB_URL, LINKEDIN_URL, SITE_NAME, AUTHOR_NAME, SITE_URL } from '@/lib/site-config';
+import {
+  completeTerminalInput,
+  parseTerminalCommand,
+} from '@/lib/ide-terminal-commands';
+import { normalizeAuthorProfile } from '@/lib/author-profile';
 
 /* ─── Output line types ─────────────────────────────────────── */
 type LineKind = 'cmd' | 'out' | 'err' | 'blank';
@@ -13,40 +18,31 @@ interface OutLine {
   id: number;
   kind: LineKind;
   text: string;
-  color?: string;         // tailwind text-* class
-  href?: string;          // makes the line a clickable link
+  color?: string;
+  href?: string;
 }
 
 let _id = 0;
 const line = (kind: LineKind, text: string, color?: string, href?: string): OutLine =>
   ({ id: _id++, kind, text, color, href });
 
-/* ─── Static command outputs ─────────────────────────────────── */
 const HELP_LINES: OutLine[] = [
   line('out', 'Kullanılabilir komutlar:', 'text-ide-primary'),
   line('blank', ''),
   line('out', '  help          → bu listeyi göster'),
-  line('out', '  whoami        → geliştirici hakkında'),
+  line('out', '  whoami        → geliştirici hakkında (profil API)'),
   line('out', '  skills        → teknoloji stack'),
   line('out', '  contact       → sosyal linkler'),
   line('out', '  ls            → yazı listesi (API\'den çekilir)'),
   line('out', '  ls posts/     → ↑ aynı'),
   line('out', '  cat <slug>    → yazıya git (ör: cat vim-shortcuts)'),
+  line('out', '  grep <terim>  → yazılarda ara (API)'),
+  line('out', '  grep -r <t>   → ↑ aynı'),
   line('out', '  stats         → blog istatistikleri'),
   line('out', '  clear         → terminali temizle'),
   line('out', '  exit          → terminali kapat'),
   line('blank', ''),
-];
-
-const WHOAMI_LINES: OutLine[] = [
-  line('out', AUTHOR_NAME, 'text-white'),
-  line('out', 'Backend Developer & AI Enthusiast'),
-  line('blank', ''),
-  line('out', '  role      →  Software Developer'),
-  line('out', '  location  →  Türkiye'),
-  line('out', '  focus     →  .NET · Python · AI Agents · Microservices'),
-  line('blank', ''),
-  line('out', `  profil    →  /about (Who am I · ${AUTHOR_NAME})`, 'text-blue-400', '/about'),
+  line('out', '  Tab           → komut / slug otomatik tamamlama', 'text-gray-500'),
   line('blank', ''),
 ];
 
@@ -78,9 +74,6 @@ const SKILLS_LINES: OutLine[] = [
   line('out', '  Gözlemlenebilirlik', 'text-white'),
   line('out', '    →  Serilog · OpenTelemetry'),
   line('blank', ''),
-  line('out', '  AI & LLM Entegrasyonu', 'text-white'),
-  line('out', '    →  RAG · MCP · LangChain'),
-  line('blank', ''),
 ];
 
 const CONTACT_LINES: OutLine[] = [
@@ -91,14 +84,24 @@ const CONTACT_LINES: OutLine[] = [
   line('blank', ''),
 ];
 
-/* ─── Welcome banner ─────────────────────────────────────────── */
 const WELCOME: OutLine[] = [
   line('out', `${SITE_NAME} IDE v2.0.4 — terminal.sh`, 'text-green-500'),
-  line('out', "Type 'help' for available commands.", 'text-gray-600'),
+  line('out', "Type 'help' for available commands. Tab completes.", 'text-gray-600'),
   line('blank', ''),
 ];
 
-/* ─── Component ──────────────────────────────────────────────── */
+const FALLBACK_WHOAMI: OutLine[] = [
+  line('out', AUTHOR_NAME, 'text-white'),
+  line('out', 'Backend Developer & AI Enthusiast'),
+  line('blank', ''),
+  line('out', '  role      →  Software Developer'),
+  line('out', '  location  →  Türkiye'),
+  line('out', '  focus     →  .NET · Python · AI Agents · Microservices'),
+  line('blank', ''),
+  line('out', `  profil    →  /about (Who am I · ${AUTHOR_NAME})`, 'text-blue-400', '/about'),
+  line('blank', ''),
+];
+
 interface IdeTerminalProps {
   onClose: () => void;
 }
@@ -110,30 +113,48 @@ export function IdeTerminal({ onClose }: IdeTerminalProps) {
   const [history, setHistory] = useState<string[]>([]);
   const [historyIdx, setHistoryIdx] = useState(-1);
   const [isFetching, setIsFetching] = useState(false);
+  const [slugCache, setSlugCache] = useState<string[]>([]);
   const inputRef = useRef<HTMLInputElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
 
-  /* Auto-scroll to bottom */
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
+    // Yalnız terminal paneli içinde kaydır; sayfa layout'ını kaydırma.
+    bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'nearest' });
   }, [output]);
 
-  /* Focus input on mount */
   useEffect(() => {
-    inputRef.current?.focus();
-  }, []);
+    if (!isFetching) {
+      inputRef.current?.focus();
+    }
+  }, [isFetching]);
 
   const append = useCallback((lines: OutLine[]) => {
     setOutput((prev) => [...prev, ...lines]);
   }, []);
 
-  /* ── Fetch posts from API ─── */
+  const loadSlugCache = useCallback(async (): Promise<string[]> => {
+    if (slugCache.length > 0) return slugCache;
+    try {
+      const res = await fetch(
+        `${API_BASE_URL}/posts?status=Published&pageSize=50&sortBy=publishedat&sortDescending=true`,
+      );
+      if (!res.ok) return [];
+      const json = await res.json();
+      const posts: Array<{ slug: string }> = json?.data?.items ?? [];
+      const slugs = posts.map((p) => p.slug).filter(Boolean);
+      setSlugCache(slugs);
+      return slugs;
+    } catch {
+      return [];
+    }
+  }, [slugCache]);
+
   const fetchPosts = useCallback(async () => {
     setIsFetching(true);
     append([line('out', 'yazılar yükleniyor...', 'text-gray-600')]);
     try {
       const res = await fetch(
-        `${API_BASE_URL}/posts?status=Published&pageSize=20&sortBy=publishedat&sortDescending=true`
+        `${API_BASE_URL}/posts?status=Published&pageSize=20&sortBy=publishedat&sortDescending=true`,
       );
       if (!res.ok) throw new Error('API hatası');
       const json = await res.json();
@@ -145,6 +166,7 @@ export function IdeTerminal({ onClose }: IdeTerminalProps) {
         return;
       }
 
+      setSlugCache(posts.map((p) => p.slug));
       const header: OutLine[] = [
         line('out', `${posts.length} yazı bulundu:`, 'text-ide-primary'),
         line('blank', ''),
@@ -156,7 +178,7 @@ export function IdeTerminal({ onClose }: IdeTerminalProps) {
           'out',
           `  📄  ${p.slug}.md${' '.repeat(Math.max(1, 40 - p.slug.length))}${d}`,
           'text-gray-300',
-          `/posts/${p.slug}`
+          `/posts/${p.slug}`,
         );
       });
       append([...header, ...rows, line('blank', '')]);
@@ -167,7 +189,6 @@ export function IdeTerminal({ onClose }: IdeTerminalProps) {
     }
   }, [append]);
 
-  /* ── Fetch stats ─── */
   const fetchStats = useCallback(async () => {
     setIsFetching(true);
     append([line('out', 'istatistikler alınıyor...', 'text-gray-600')]);
@@ -176,7 +197,6 @@ export function IdeTerminal({ onClose }: IdeTerminalProps) {
       if (!res.ok) throw new Error();
       const json = await res.json();
       const total: number = json?.data?.totalCount ?? 0;
-      const totalViews: number = json?.data?.items?.[0]?.viewCount ?? '—';
 
       append([
         line('out', 'Blog İstatistikleri', 'text-ide-primary'),
@@ -193,82 +213,179 @@ export function IdeTerminal({ onClose }: IdeTerminalProps) {
     }
   }, [append]);
 
-  /* ── Command executor ─── */
+  const fetchWhoami = useCallback(async () => {
+    setIsFetching(true);
+    append([line('out', 'profil yükleniyor...', 'text-gray-600')]);
+    try {
+      const res = await fetch(`${API_BASE_URL}/profile`, { cache: 'no-store' });
+      if (!res.ok) throw new Error('profile unavailable');
+      const json = await res.json();
+      const profile = normalizeAuthorProfile(json?.data ?? json);
+      if (!profile) throw new Error('invalid profile');
+
+      const summary = profile.sections[0];
+      const bodyPreview = summary?.body
+        ?.replace(/[#>*_`]/g, '')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 160);
+
+      append([
+        line('out', profile.ownerName || AUTHOR_NAME, 'text-white'),
+        line('out', `profil r${profile.revision} · ${profile.contentHash.slice(0, 12)}`, 'text-gray-500'),
+        line('blank', ''),
+        line('out', `  sections  →  ${profile.sections.length}`),
+        line('out', `  language  →  ${profile.language}`),
+        ...(bodyPreview ? [line('out', `  summary   →  ${bodyPreview}${(summary?.body.length ?? 0) > 160 ? '…' : ''}`)] : []),
+        line('blank', ''),
+        ...profile.contactChannels.slice(0, 4).map((channel) =>
+          line('out', `  ${channel.label.padEnd(10)}→  ${channel.url.replace(/^https?:\/\//, '')}`, 'text-blue-400', channel.url),
+        ),
+        line('blank', ''),
+        line('out', `  profil    →  /about`, 'text-blue-400', '/about'),
+        line('blank', ''),
+      ]);
+    } catch {
+      append([
+        line('out', 'profil API kullanılamıyor — yerel özet:', 'text-yellow-500'),
+        line('blank', ''),
+        ...FALLBACK_WHOAMI,
+      ]);
+    } finally {
+      setIsFetching(false);
+    }
+  }, [append]);
+
+  const fetchGrep = useCallback(async (term: string) => {
+    setIsFetching(true);
+    append([line('out', `grep -r "${term}" ./posts/ ...`, 'text-gray-600')]);
+    try {
+      const res = await fetch(
+        `${API_BASE_URL}/posts?status=Published&pageSize=15&searchTerm=${encodeURIComponent(term)}`,
+      );
+      if (!res.ok) throw new Error('API hatası');
+      const json = await res.json();
+      const posts: Array<{ title: string; slug: string; excerpt?: string }> =
+        json?.data?.items ?? [];
+      const total: number = json?.data?.totalCount ?? posts.length;
+
+      if (!posts.length) {
+        append([
+          line('out', `eşleşme yok: "${term}"`, 'text-red-400'),
+          line('blank', ''),
+        ]);
+        return;
+      }
+
+      append([
+        line('out', `${total} sonuç:`, 'text-ide-primary'),
+        line('blank', ''),
+        ...posts.map((p) =>
+          line(
+            'out',
+            `  ${p.slug}.md  —  ${p.title}`,
+            'text-gray-300',
+            `/posts/${p.slug}`,
+          ),
+        ),
+        line('blank', ''),
+      ]);
+    } catch {
+      append([line('err', 'arama başarısız — API bağlantısını kontrol edin.')]);
+    } finally {
+      setIsFetching(false);
+    }
+  }, [append]);
+
   const execute = useCallback(
     (raw: string) => {
-      const cmd = raw.trim().toLowerCase();
+      const parsed = parseTerminalCommand(raw);
       const cmdLine = line('cmd', `$ ${raw.trim()}`);
 
-      if (!cmd) return;
+      if (parsed.kind === 'empty') return;
 
-      // Add to history
       setHistory((h) => [raw.trim(), ...h.slice(0, 49)]);
       setHistoryIdx(-1);
-
-      // Echo the command
       append([cmdLine]);
 
-      switch (true) {
-        case cmd === 'help':
+      switch (parsed.kind) {
+        case 'help':
           append(HELP_LINES);
           break;
-
-        case cmd === 'whoami':
-          append(WHOAMI_LINES);
+        case 'whoami':
+          void fetchWhoami();
           break;
-
-        case cmd === 'skills':
+        case 'skills':
           append(SKILLS_LINES);
           break;
-
-        case cmd === 'contact':
+        case 'contact':
           append(CONTACT_LINES);
           break;
-
-        case cmd === 'ls' || cmd === 'ls posts/' || cmd === 'ls ./posts/':
-          fetchPosts();
+        case 'ls':
+          void fetchPosts();
           break;
-
-        case cmd === 'stats':
-          fetchStats();
+        case 'stats':
+          void fetchStats();
           break;
-
-        case cmd.startsWith('cat '):
-          {
-            const slug = cmd.replace('cat ', '').replace('.md', '').trim();
-            if (!slug) {
-              append([line('err', 'kullanım: cat <slug>')]);
-            } else {
-              append([line('out', `→ /posts/${slug} sayfasına gidiliyor...`, 'text-ide-primary')]);
-              setTimeout(() => router.push(`/posts/${slug}`), 400);
-            }
+        case 'grep':
+          if (!parsed.value) {
+            append([
+              line('err', 'kullanım: grep <terim>'),
+              line('out', '  örnek: grep docker', 'text-gray-600'),
+              line('blank', ''),
+            ]);
+          } else {
+            void fetchGrep(parsed.value);
           }
           break;
-
-        case cmd === 'clear':
+        case 'cat':
+          if (!parsed.value) {
+            append([line('err', 'kullanım: cat <slug>')]);
+          } else {
+            append([line('out', `→ /posts/${parsed.value} sayfasına gidiliyor...`, 'text-ide-primary')]);
+            setTimeout(() => {
+              document.documentElement.scrollTop = 0;
+              document.body.scrollTop = 0;
+              void router.push(`/posts/${parsed.value}`, { scroll: false });
+            }, 400);
+          }
+          break;
+        case 'clear':
           setOutput([]);
           break;
-
-        case cmd === 'exit':
+        case 'exit':
           onClose();
           break;
-
-        default:
+        case 'unknown':
           append([
             line('err', `komut bulunamadı: ${raw.trim()}`),
             line('out', "  'help' yazarak komut listesine bakabilirsiniz.", 'text-gray-600'),
             line('blank', ''),
           ]);
+          break;
+        default: {
+          const _exhaustive: never = parsed.kind;
+          void _exhaustive;
+          break;
+        }
       }
     },
-    [append, fetchPosts, fetchStats, router, onClose]
+    [append, fetchPosts, fetchStats, fetchWhoami, fetchGrep, router, onClose],
   );
 
-  /* ── Keyboard handler ─── */
+  const handleTabComplete = async () => {
+    const slugs = await loadSlugCache();
+    const suggestion = completeTerminalInput(input, slugs);
+    if (suggestion) setInput(suggestion);
+  };
+
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.key === 'Enter') {
       execute(input);
       setInput('');
+    } else if (e.key === 'Tab') {
+      e.preventDefault();
+      void handleTabComplete();
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
       const next = Math.min(historyIdx + 1, history.length - 1);
@@ -283,36 +400,50 @@ export function IdeTerminal({ onClose }: IdeTerminalProps) {
   };
 
   return (
-    <div className="h-52 flex flex-col border-t border-ide-border bg-ide-bg shrink-0 font-mono text-xs">
-      {/* Panel header */}
-      <div className="h-7 bg-ide-sidebar border-b border-ide-border flex items-center justify-between px-3 shrink-0">
-        <div className="flex items-center gap-3">
-          <span className="text-[10px] text-gray-500 uppercase tracking-widest">Terminal</span>
-          <span className="text-[10px] bg-ide-bg border border-ide-border/60 px-2 py-0.5 rounded text-ide-primary">
+    <div
+      className="h-[min(13rem,38dvh)] sm:h-52 flex flex-col border-t border-ide-border bg-ide-bg shrink-0 font-mono text-xs"
+      data-testid="ide-terminal"
+    >
+      <div className="h-8 sm:h-7 bg-ide-sidebar border-b border-ide-border flex items-center justify-between px-2 sm:px-3 shrink-0 gap-2">
+        <div className="flex items-center gap-2 sm:gap-3 min-w-0">
+          <span className="text-[10px] text-gray-500 uppercase tracking-widest shrink-0">Terminal</span>
+          <span className="text-[10px] bg-ide-bg border border-ide-border/60 px-2 py-0.5 rounded text-ide-primary truncate">
             terminal.sh
           </span>
         </div>
-        <div className="flex items-center gap-1">
+        <div className="flex items-center gap-0.5 shrink-0">
+          <button
+            type="button"
+            onMouseDown={(e) => e.preventDefault()}
+            onPointerDown={(e) => e.preventDefault()}
+            onClick={() => {
+              void handleTabComplete().finally(() => inputRef.current?.focus());
+            }}
+            title="Tab tamamla"
+            className="sm:hidden min-w-10 min-h-8 px-2 text-[10px] uppercase tracking-wide text-ide-primary border border-ide-primary/40 rounded hover:bg-ide-primary/10"
+            data-testid="terminal-tab-complete"
+          >
+            Tab
+          </button>
           <button
             onClick={() => setOutput([])}
             title="Temizle"
-            className="p-1 text-gray-600 hover:text-gray-400 transition-colors"
+            className="min-w-9 min-h-9 sm:min-w-0 sm:min-h-0 sm:p-1 flex items-center justify-center text-gray-600 hover:text-gray-400 transition-colors"
           >
-            <Minus className="w-3 h-3" />
+            <Minus className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
           </button>
           <button
             onClick={onClose}
             title="Kapat"
-            className="p-1 text-gray-600 hover:text-red-400 transition-colors"
+            className="min-w-9 min-h-9 sm:min-w-0 sm:min-h-0 sm:p-1 flex items-center justify-center text-gray-600 hover:text-red-400 transition-colors"
           >
-            <X className="w-3 h-3" />
+            <X className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
           </button>
         </div>
       </div>
 
-      {/* Output area */}
       <div
-        className="flex-1 overflow-y-auto ide-scrollbar px-3 py-2 space-y-0.5 cursor-text"
+        className="flex-1 overflow-y-auto overflow-x-hidden ide-scrollbar px-3 py-2 space-y-0.5 cursor-text"
         onClick={() => inputRef.current?.focus()}
       >
         {output.map((l) => {
@@ -322,8 +453,8 @@ export function IdeTerminal({ onClose }: IdeTerminalProps) {
             l.kind === 'cmd'
               ? 'text-ide-primary'
               : l.kind === 'err'
-              ? 'text-red-400'
-              : l.color ?? 'text-gray-400';
+                ? 'text-red-400'
+                : l.color ?? 'text-gray-400';
 
           if (l.href) {
             return (
@@ -332,7 +463,7 @@ export function IdeTerminal({ onClose }: IdeTerminalProps) {
                   href={l.href}
                   target={l.href.startsWith('http') ? '_blank' : undefined}
                   rel="noopener noreferrer"
-                  className={`${base} hover:underline hover:text-white cursor-pointer block whitespace-pre`}
+                  className={`${base} hover:underline hover:text-white cursor-pointer block whitespace-pre-wrap break-words`}
                   onClick={(e) => {
                     if (!l.href!.startsWith('http')) {
                       e.preventDefault();
@@ -347,15 +478,14 @@ export function IdeTerminal({ onClose }: IdeTerminalProps) {
           }
 
           return (
-            <div key={l.id} className={`${base} whitespace-pre leading-relaxed`}>
+            <div key={l.id} className={`${base} whitespace-pre-wrap break-words leading-relaxed`}>
               {l.text}
             </div>
           );
         })}
 
-        {/* Active input line */}
         <div className="flex items-center gap-1.5 pt-0.5">
-          <span className="text-ide-primary shrink-0">$</span>
+          <span className="text-ide-primary shrink-0 text-base sm:text-xs">$</span>
           <input
             ref={inputRef}
             value={input}
@@ -363,9 +493,10 @@ export function IdeTerminal({ onClose }: IdeTerminalProps) {
             onKeyDown={handleKeyDown}
             disabled={isFetching}
             placeholder={isFetching ? 'bekleniyor...' : ''}
-            className="flex-1 bg-transparent text-white outline-none placeholder:text-gray-700 caret-ide-primary"
+            className="flex-1 min-w-0 bg-transparent text-white outline-none placeholder:text-gray-700 caret-ide-primary text-base sm:text-xs"
             autoComplete="off"
             spellCheck={false}
+            enterKeyHint="go"
           />
         </div>
 

@@ -37,6 +37,8 @@ export interface BlogPost {
   featuredImageUrl?: string;
   status: PostStatus;
   viewCount: number;
+  likeCount?: number;
+  readingTimeMinutes?: number;
   publishedAt?: string;
   createdAt: string;
   updatedAt?: string;

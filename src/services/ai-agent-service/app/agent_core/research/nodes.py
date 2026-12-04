@@ -1105,7 +1105,7 @@ def make_control(deps: ResearchDeps) -> Callable[[ResearchState], Any]:
                 model=deps.model, guard=deps.guard, action_id=action_id, cancel=deps.tasks.cancel,
                 deadline=deps.deadline, events_sink=verification_events, answer_language=context.language,
                 require_question_answer=web_question, require_complete_answer=web_question,
-                required_parts=tuple(part.text for part in requirements))
+                required_parts=tuple(part.text for part in requirements), attribute_article_binding=article_comparison)
 
         async def repair_summary():
             request = _focused_summary_request(state, tuple(source_evidence), requirements, repair=True)

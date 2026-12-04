@@ -45,6 +45,10 @@ _ARTICLE_ATTRIBUTION = re.compile(
     r"\b(?:article|post|author|makale\w*|yazar\w*|yazi(?:ya|da|daki|nin)?)\b.*\b(?:states?|says?|claims?|recommends?|"
     r"according|reports?|belirt\w*|soyl\w*|iddia\w*|oner\w*|anlat\w*|gore)\b|"
     r"\baccording to (?:the )?(?:article|post|author)\b|^(?:bu |ilgili )?(?:yazida|makalede)\b", re.I)
+_EXTERNAL_ATTRIBUTION = re.compile(
+    r"\b(?:microsoft|official|external|resmi|rehber\w*|dokuman\w*)\b[^.!?;\n]{0,65}"
+    r"\b(?:gore|belirt\w*|recommend\w*|states?|says?)\b|"
+    r"\baccording to (?:the )?(?:microsoft|official|external|documentation|guidance)\b", re.I)
 _QA_SOURCE_ABSENCE = re.compile(
     r"^(?:(?:the|this|these) )?(?:(?:provided|given|available|retrieved|reviewed|consulted|searched) )?"
     r"(?:article|context|sources?|excerpts?|evidence|text) "
@@ -316,8 +320,10 @@ def _parse_verdict(
     require_question_answer: bool = False, answer_language: str | None = None,
     require_complete_answer: bool = False,
     required_parts: tuple[str, ...] = (),
+    attribute_article_binding: bool = False,
 ) -> GroundingResult:
     part_ids = tuple(f"R{index}" for index in range(1, len(required_parts) + 1))
+    attribute_article_binding = attribute_article_binding and bool(part_ids)
     require_question_answer = require_question_answer or bool(part_ids)
     require_complete_answer = require_complete_answer or bool(part_ids)
     try:
@@ -363,6 +369,7 @@ def _parse_verdict(
             valid = not _QA_SOURCE_ABSENCE.match(statement)
         selected: list[GroundingEvidence] = []
         quotes: list[str] = []
+        retained_text = segment.text
         if valid:
             for binding in bindings:
                 if not isinstance(binding, dict) or set(binding) != {"source", "quote"}:
@@ -370,6 +377,8 @@ def _parse_verdict(
                     break
                 source = by_label.get(binding["source"]) if isinstance(binding["source"], str) else None
                 quote = binding["quote"]
+                if quote is None and attribute_article_binding and source is not None and source.role == "article_claim":
+                    quote = source.text
                 if (source is None or not isinstance(quote, str) or not 12 <= len(quote) <= 600
                         or len(quote.split()) < 2 or quote not in source.text):
                     valid = False
@@ -393,7 +402,15 @@ def _parse_verdict(
             if all(source.role == "article_claim" for source in selected):
                 # An article can establish its own stated position, not the
                 # truth of a researched conclusion lacking external evidence.
-                valid = valid and bool(_ARTICLE_ATTRIBUTION.search(fold_text(normalize_segment(segment.text))))
+                statement = fold_text(normalize_segment(segment.text))
+                attributed = bool(_ARTICLE_ATTRIBUTION.search(statement))
+                if attribute_article_binding and _EXTERNAL_ATTRIBUTION.search(statement):
+                    valid = False
+                elif not attributed and attribute_article_binding and not segment.code:
+                    prefix = "Yazıya göre, " if (answer_language or "").casefold().startswith("tr") else "According to the article, "
+                    retained_text = prefix + segment.text
+                else:
+                    valid = valid and attributed
             if segment.code:
                 # Source code is never authorized by an unrelated prose quote.
                 body = "\n".join(segment.text.splitlines()[1:-1]).strip()
@@ -401,8 +418,8 @@ def _parse_verdict(
         if valid:
             answers_question = verdict.get("answers_question", False)
             answer_retained = answer_retained or answers_question
-            kept.append(segment.text)
-            claim = GroundedClaim(segment.text, tuple(source.label for source in selected), tuple(quotes))
+            kept.append(retained_text)
+            claim = GroundedClaim(retained_text, tuple(source.label for source in selected), tuple(quotes))
             accepted_claims.append(claim)
             if part_ids and answers_question:
                 accepted_answer_parts[segment.id] = claim
@@ -430,6 +447,7 @@ async def verify_answer(
     require_question_answer: bool = False, answer_language: str | None = None,
     require_complete_answer: bool = False,
     required_parts: tuple[str, ...] = (),
+    attribute_article_binding: bool = False,
 ) -> GroundingResult:
     """One bounded, billed verification call; malformed verdicts fail closed.
 
@@ -440,6 +458,7 @@ async def verify_answer(
         or sum(len(part) for part in required_parts) > MAX_ANSWER_CHARS):
         raise PortError(AgentErrorCode.VALIDATION_ERROR, "Required answer parts exceed the bounded context", port="grounding")
     parts = [{"id": f"R{index}", "text": text} for index, text in enumerate(required_parts, start=1)]
+    attribute_article_binding = attribute_article_binding and bool(parts)
     require_question_answer = require_question_answer or bool(parts)
     require_complete_answer = require_complete_answer or bool(parts)
     segments = split_answer(answer)
@@ -504,7 +523,10 @@ async def verify_answer(
             "Retain no unsupported general knowledge. " + response_format +
             "Return one item for EVERY original segment in original order. "
             "Do not change IDs or write answer text. Every supported item needs one or two exact, nontrivial "
-            "source quotes (12-600 characters). Unsupported items use supported:false,evidence:[]."
+            "source quotes (12-600 characters). Unsupported items use supported:false,evidence:[]. "
+            + ('When an ARTICLE excerpt supports a statement, always bind it as {"source":"A1","quote":null} '
+               "instead of retyping it. The application uses that exact bounded excerpt and attributes the statement to the article. "
+               "Do not use null for web evidence. Bind independent guidance to WEB evidence." if attribute_article_binding else "")
         ),
         prompt=json.dumps(payload, ensure_ascii=False), max_output_tokens=3072,
         metadata={"flow": "evidence_verification"},
@@ -519,6 +541,7 @@ async def verify_answer(
         cancel=cancel, deadline=deadline, token_estimate=estimate_model_tokens(request), events_sink=events_sink)
     result = _parse_verdict(outcome.value.text, segments, evidence,
         require_question_answer=require_question_answer, answer_language=answer_language,
-        require_complete_answer=require_complete_answer, required_parts=required_parts)
+        require_complete_answer=require_complete_answer, required_parts=required_parts,
+        attribute_article_binding=attribute_article_binding)
     result.events = outcome.events
     return result

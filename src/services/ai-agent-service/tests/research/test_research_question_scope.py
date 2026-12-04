@@ -357,7 +357,7 @@ def test_focused_article_comparison_checks_original_article_and_independent_web_
             web_id = verdicts[-1]["id"]
             article_ids = [verdicts[0]["id"]] if bind_article else [web_id]
             return response(json.dumps({"answers_all_parts": aggregate_complete, "segments": verdicts,
-                "part_coverage": {"R1": article_ids, "R2": article_ids, "R3": [web_id]}}))
+                "part_coverage": {"R1": article_ids, "R2": article_ids, "R3": article_ids, "R4": [web_id]}}))
 
     monkeypatch.setattr(HttpFetcher, "fetch", fetch)
     result = asyncio.run(run_deep_research(context, None, model=Model(),

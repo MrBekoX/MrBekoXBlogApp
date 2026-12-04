@@ -278,6 +278,7 @@ def _parse_verdict(
     if require_question_answer:
         fields.add("answers_question")
     answer_retained = not require_question_answer
+    lost_answer_part = False
     for segment, verdict in zip(segments, verdicts, strict=True):
         if not isinstance(verdict, dict) or set(verdict) != fields:
             raise PortError(AgentErrorCode.VALIDATION_ERROR, "The evidence verifier returned invalid segment fields", port="grounding")
@@ -336,10 +337,11 @@ def _parse_verdict(
                     labels.append(source.label)
         else:
             rejected.append(segment.id)
+            lost_answer_part |= verdict.get("answers_question", False)
     if not answer_retained:
         return GroundingResult(answer="", rejected=[segment.id for segment in segments])
     return GroundingResult(answer="\n\n".join(kept), labels=labels, rejected=rejected, claims=accepted_claims,
-        answers_all_parts=bool(data.get("answers_all_parts")) and not rejected)
+        answers_all_parts=bool(data.get("answers_all_parts")) and not lost_answer_part)
 
 
 async def verify_answer(
@@ -380,7 +382,11 @@ async def verify_answer(
         response_format = (
             'In the JSON object add the required top-level boolean "answers_all_parts" beside "segments". '
             'Set it true only when supported answer-bearing segments collectively address every requested part '
-            'and honor any explicit source constraints. Otherwise set it false. '
+            'and honor any explicit source constraints. Judge coverage on supported answer-bearing segments alone. '
+            'The report attaches references from the verified source bindings, so a request for official sources '
+            'does not require the answer text itself to include their names or links. The report explains article '
+            'scope separately when the article does not address the topic. An incidental reference to the article '
+            'does not add a requested comparison. Otherwise set the boolean false. '
             + response_format.replace('key segments', 'keys answers_all_parts and segments')
                 .replace('{"segments":', '{"answers_all_parts":true,"segments":')
         )

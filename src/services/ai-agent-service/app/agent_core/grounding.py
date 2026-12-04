@@ -278,6 +278,7 @@ def _parse_verdict(
     if require_question_answer:
         fields.add("answers_question")
     answer_retained = not require_question_answer
+    lost_answer_part = False
     for segment, verdict in zip(segments, verdicts, strict=True):
         if not isinstance(verdict, dict) or set(verdict) != fields:
             raise PortError(AgentErrorCode.VALIDATION_ERROR, "The evidence verifier returned invalid segment fields", port="grounding")
@@ -336,10 +337,11 @@ def _parse_verdict(
                     labels.append(source.label)
         else:
             rejected.append(segment.id)
+            lost_answer_part |= verdict.get("answers_question", False)
     if not answer_retained:
         return GroundingResult(answer="", rejected=[segment.id for segment in segments])
     return GroundingResult(answer="\n\n".join(kept), labels=labels, rejected=rejected, claims=accepted_claims,
-        answers_all_parts=bool(data.get("answers_all_parts")) and not rejected)
+        answers_all_parts=bool(data.get("answers_all_parts")) and not lost_answer_part)
 
 
 async def verify_answer(

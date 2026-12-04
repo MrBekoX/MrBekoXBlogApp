@@ -191,6 +191,33 @@ def test_search_rejects_exhausted_token_budget_before_sending(monkeypatch):
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize(("tokens", "expected"), [(9000, 2), (2500, 4)])
+def test_hosted_search_admission_leaves_answer_room_after_measured_usage(monkeypatch, tokens, expected):
+    async def scenario():
+        dispatched = 0
+
+        async def respond(request):
+            nonlocal dispatched
+            dispatched += 1
+            await asyncio.sleep(0)
+            return httpx.Response(200, json={**native_output(),
+                "usage": {"input_tokens": tokens - 35, "output_tokens": 35}})
+
+        mock_client(monkeypatch, respond)
+        guard = guard_for_test(max_search_calls=4, max_total_tokens=32000)
+        search = research_tools_from_env(ENV)(guard)["search_web"]
+        await search.search("main research question")
+        followups = await asyncio.gather(*(search.search(f"evidence topic {index}") for index in range(3)),
+                                         return_exceptions=True)
+        rejected = [item for item in followups if isinstance(item, PortError)]
+        assert all(error.code is AgentErrorCode.BUDGET_EXHAUSTED for error in rejected)
+        assert dispatched == expected
+        assert len(rejected) == 4 - expected
+        assert (await guard.usage()).committed[BudgetKind.TOKEN] == tokens * expected
+
+    asyncio.run(scenario())
+
+
 def test_search_cancellation_closes_in_flight_request_and_preserves_uncertain_usage(monkeypatch):
     async def scenario():
         started = asyncio.Event()

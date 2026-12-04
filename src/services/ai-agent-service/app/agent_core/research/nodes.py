@@ -161,6 +161,27 @@ def _uses_question_evidence(state: ResearchState) -> bool:
     )
 
 
+def _document_url(url: str) -> str:
+    return urlsplit(url)._replace(query="", fragment="").geturl()
+
+
+def _verified_source_text(deps: ResearchDeps, run_id: str, entry: SourceLedgerEntry) -> str | None:
+    if not entry.full_page_read or entry.extraction_status != ExtractionStatus.OK or entry.duplicate_of is not None:
+        return None
+    try:
+        text = deps.tasks.artifacts.get(run_id, entry.artifact_id)
+    except KeyError:
+        return None
+    return text if text and compute_content_hash(text) == entry.content_hash else None
+
+
+def _comparison_documents(question: str) -> set[str]:
+    if not is_article_comparison_question(question):
+        return set()
+    documents = set(official_documentation_urls(question))
+    return documents if len(documents) > 1 else set()
+
+
 async def _publish(
     progress: ProgressSink | None,
     run_id: str,
@@ -641,6 +662,16 @@ def make_coverage(deps: ResearchDeps) -> Callable[[ResearchState], Any]:
             unresolved_sub_questions=unresolved,
         )
 
+        # When both requested first-party comparison documents are already
+        # present and readable, spend remaining model budget on proving the
+        # comparison rather than running another discovery query.
+        documents = _comparison_documents(context.question) if _uses_question_evidence(state) else set()
+        if documents:
+            acquired = {_document_url(entry.final_url) for entry in state.get("sources") or []
+                        if _document_url(entry.final_url) in documents and _verified_source_text(deps, context.run_id, entry)}
+            if documents <= acquired:
+                return {"coverage": assessment, "next_gather": []}
+
         next_tasks: list[GatherTask] = []
         issued = set(state.get("queries_issued") or [])
         question_focused = _uses_question_evidence(state) or not claims
@@ -763,27 +794,26 @@ def _question_sources(state: ResearchState, deps: ResearchDeps) -> list[tuple[So
     snapshot = state.get("snapshot")
     scope = official_docs_for_query(context.question)
     canonical = set(official_documentation_urls(context.question))
+    comparison_documents = _comparison_documents(context.question)
     pages: list[QuestionPage] = []
     by_id: dict[str, SourceLedgerEntry] = {}
     seen: set[str] = set()
     entries = sorted(state.get("sources") or [], key=lambda entry: (entry.priority_rank, entry.final_url))
     for entry in entries:
-        if (not entry.full_page_read or entry.extraction_status != ExtractionStatus.OK
-                or entry.duplicate_of is not None or entry.content_hash in seen):
+        if entry.content_hash in seen:
             continue
         if scope is not None and not scope.admits_url(entry.final_url):
             continue
-        try:
-            text = deps.tasks.artifacts.get(context.run_id, entry.artifact_id)
-        except KeyError:
+        text = _verified_source_text(deps, context.run_id, entry)
+        if text is None:
             continue
-        if compute_content_hash(text) != entry.content_hash:
-            continue
-        target = urlsplit(entry.final_url)._replace(query="", fragment="").geturl()
+        target = _document_url(entry.final_url)
         rank = -1 if target in canonical else entry.priority_rank
         pages.append(QuestionPage(entry.source_id, text, rank))
         by_id[entry.source_id] = entry
         seen.add(entry.content_hash)
+    if comparison_documents and comparison_documents <= {_document_url(entry.final_url) for entry in by_id.values()}:
+        pages = [page for page in pages if _document_url(by_id[page.source_id].final_url) in comparison_documents]
     passages = select_question_passages(context.question, snapshot.title if snapshot else "", pages)
     sources = []
     for index, passage in enumerate(passages, start=1):

@@ -76,7 +76,9 @@ from .profile.detection import (
     is_owner_profile_question,
     is_visitor_identity_question,
     is_visitor_identity_route,
+    mentions_owner,
 )
+from .profile.policy import has_profile_privacy_signal
 
 __all__ = [
     "RouterSuggestion",
@@ -143,9 +145,10 @@ _ANALYSIS_SIGNALS = (
 #: Makale bağlamına açık göndermeler; bağlam yokken belirsizlik sinyalidir
 #: (ölçüt 7: "Gerekli makale bağlamı mevcut mu?").
 _ARTICLE_REFERENCE_SIGNALS = (
-    "bu makale", "makaledeki", "makalede", "yazıda", "yazardaki",
-    "the article", "this article", "in the post", "yazıdaki",
+    "bu makale", "makaledeki", "makalede", "yazardaki",
+    "the article", "this article", "in the post",
 )
+_ARTICLE_POST_REFERENCE = re.compile(r"\byazida(?:ki)?\b")
 
 #: Kişisel bağlam göndermeleri: profil/proje verisi olmadan bu sorular
 #: tahminle cevaplanmaz, açıklama istenir (plan A5: "Eksik kişisel bilgi
@@ -545,6 +548,16 @@ def profile_route_signal(context: ExecutionContext, *, profile_identity: Profile
     if legacy is RunIntent.COLLABORATION:
         return None
     if context.conversation_topic is None and legacy in (RunIntent.PROJECTS, RunIntent.CONTENT_SUGGESTION):
+        return None
+    # The folded Turkish post reference disambiguates an explicit article
+    # research request that otherwise matches only a named profile project.
+    if (
+        article_bound and context.mode_preference is ModePreference.DEEP_RESEARCH
+        and _ARTICLE_POST_REFERENCE.search(_folded(question))
+        and legacy is not RunIntent.PROFILE
+        and not mentions_owner(question, allow_weak=False, identity=profile_identity)
+        and not has_profile_privacy_signal(question, identity=profile_identity)
+    ):
         return None
     return OWNER_PROFILE_REASON
 

@@ -35,6 +35,7 @@ __all__ = [
     "PolicyVerdict",
     "contact_channels_line",
     "evaluate_policy",
+    "has_profile_privacy_signal",
     "policy_note",
     "policy_only_answer",
 ]
@@ -370,6 +371,17 @@ def evaluate_policy(
         remainder=" ".join(remainder.split()),
         matched_spans=tuple(spans),
     )
+
+
+_ROUTING_PRIVACY = PrivacyConfig(
+    undisclosed_topics=[rule.category for rule in _UNDISCLOSED_RULES],
+    unknown_fields=[rule.category for rule in _UNKNOWN_RULES],
+)
+
+
+def has_profile_privacy_signal(question: str, *, identity: ProfileIdentity | None = None) -> bool:
+    """Preserve the profile route for any supported privacy category."""
+    return evaluate_policy(question, _ROUTING_PRIVACY, identity=identity).flagged
 
 
 def contact_channels_line(channels: list[ContactChannel], language: str) -> str:

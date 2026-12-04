@@ -102,6 +102,7 @@ graph TB
 - **SignalR** for real-time updates (`/hubs/public-cache`, `/hubs/agent-runs`)
 - **Serilog** for structured logging
 - **OpenTelemetry** for observability
+- **Magick.NET Q16** for raster media and a separately executed FFmpeg decoder for APNG
 
 ### Frontend
 - **Next.js 16** with App Router
@@ -302,6 +303,15 @@ dotnet restore
 dotnet run
 ```
 
+For APNG uploads and media tests in a source-run backend, set
+`BLOGAPP_FFMPEG_PATH` to the absolute path of a trusted FFmpeg executable with
+APNG decode and raw video output. The Docker build ships the restricted LGPL
+FFmpeg binary from [the pinned source build](docker/backend/build-apng-ffmpeg.sh).
+
+The media route preserves the upload response, still and animated WebP
+thumbnails, 16-bit PNG values in original-format mode, and animation frame
+timing. JPEG, PNG/APNG, GIF and WebP remain the supported image codecs.
+
 #### Frontend
 ```bash
 cd src/frontend/blogapp-web
@@ -332,6 +342,7 @@ python -m app.service_main
 | `JwtSettings__Secret` | JWT signing key (min 32 chars) | Yes |
 | `JwtSettings__Issuer` | JWT issuer | No |
 | `JwtSettings__Audience` | JWT audience | No |
+| `BLOGAPP_FFMPEG_PATH` | Absolute path to the trusted APNG decoder executable | For APNG uploads |
 | `RabbitMq__Host` | RabbitMQ host | Yes |
 | `RabbitMq__Port` | RabbitMQ port (default: 5672) | No |
 | `RabbitMq__UserName` | RabbitMQ username | Yes |
@@ -356,10 +367,11 @@ python -m app.service_main
 
 | Variable | Description | Default | Required |
 |----------|-------------|---------|----------|
-| `AGENT_LLM_API_KEY` | Remote chat credential | — | Yes |
-| `AGENT_LLM_MODEL` | Explicit provider model | — | Yes |
-| `AGENT_LLM_BASE_URL` | Chat API base URL | `https://api.openai.com/v1` | No |
-| `AGENT_EMBEDDING_API_KEY` | Embedding credential | Chat key fallback | Yes |
+| `AGENT_LLM_API_KEY` | Generation credential | — | Yes |
+| `AGENT_LLM_MODEL` | Generation model | `gpt-6-luna` on OpenAI | Yes for custom URLs |
+| `AGENT_LLM_BASE_URL` | Generation API base URL | `https://api.openai.com/v1` | No |
+| `AGENT_LLM_API_MODE` | Generation API | Responses for GPT-6 Luna on OpenAI | No |
+| `AGENT_EMBEDDING_API_KEY` | Embedding credential | Generation key when both URLs are official OpenAI | Yes for custom generation or embedding URLs |
 | `AGENT_EMBEDDING_MODEL` | Embedding model | `text-embedding-3-small` | No |
 | `AGENT_DB_PASSWORD` | Worker PostgreSQL credential | — | Yes |
 | `AGENT_BROKER_HOST` | Broker host | `127.0.0.1` | No |

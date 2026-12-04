@@ -8,13 +8,25 @@ or the host's secret configuration.
 
 ## Providers
 
-Chat completion requires `AGENT_LLM_API_KEY` and `AGENT_LLM_MODEL`. The optional
-`AGENT_LLM_BASE_URL` selects an OpenAI-compatible chat endpoint. The worker refuses
-to start when required provider settings are missing or malformed.
+Generation requires `AGENT_LLM_API_KEY`. The official OpenAI endpoint defaults
+to GPT-6 Luna via Responses with reasoning effort `none`. For a custom
+`AGENT_LLM_BASE_URL`, set an explicit `AGENT_LLM_MODEL`. The worker rejects
+missing or malformed required settings before taking jobs.
+
+See the [service README](../README.md#configuration) for protocol and capability
+overrides.
+
+For OpenAI generation, temporary throttling and confirmed overload can retry
+within the attempt and run budgets. The worker honors `Retry-After` when it fits
+the remaining time and applies jittered backoff when the provider gives no delay.
+Billing and quota errors end the call. An ambiguous error after transmission
+ends the call and retains the token reservation as uncertain usage. See the
+[OpenAI rate limit guide](https://developers.openai.com/api/docs/guides/rate-limits).
 
 Embeddings use `text-embedding-3-small`, 1536 dimensions, and the independent
 `AGENT_EMBEDDING_BASE_URL` (default `https://api.openai.com/v1`). Set
-`AGENT_EMBEDDING_API_KEY`, or reuse `AGENT_LLM_API_KEY` for OpenAI. The batch size is
+`AGENT_EMBEDDING_API_KEY` for a custom endpoint. Both base URLs must be the
+official OpenAI URL to reuse `AGENT_LLM_API_KEY`. The batch size is
 bounded to 32 to limit request memory on a small host. Provider failures remain
 explicit failures; they do not fall back to locally generated substitute vectors.
 
@@ -67,8 +79,10 @@ pages and, only when search is configured, 8 searches. `AGENT_MAX_TOOL_CALLS` an
 external research. A zero external budget is never rounded up; internal bounded
 article retrieval does not grant permission to search or fetch external pages.
 
-Chat token accounting includes the system message, prompt and bounded output.
-When a provider omits usage, conservative estimates are marked as estimates.
+Generation token accounting includes instructions, prompt and bounded output.
+Responses requires terminal token usage, which includes any reasoning tokens.
+For compatible Chat Completions APIs that omit usage, conservative estimates
+are marked as estimates.
 This is not a currency cap across all providers: separately billed embedding
 requests have their own bounded input/batch sizes and persistent cache.
 
@@ -101,29 +115,11 @@ as unknown and requires an explicit status check, never silent resubmission.
 
 ## Acceptance evidence
 
-### Development sequence
-
-The current phase is bug fixing and development, with offline regression tests,
-isolated PostgreSQL/RabbitMQ checks and loopback browser fixtures. Model-backed
-acceptance is deferred until development is complete; the planned first target
-is local Ollama. No model server, model download or provider evaluation is
-started as part of this phase.
-
-The chat configuration accepts loopback HTTP endpoints, but actual Ollama SSE,
-usage and generation/verifier behavior must be checked in that later phase. The
-current full-pipeline runner intentionally retains the production embedding
-model `text-embedding-3-small` and its 1536-dimensional index. Testing local
-embeddings will require an explicit Ollama model/dimension choice and an isolated
-index; existing vectors must not be relabeled or mixed with another model. A
-local acceptance mode must be kept separate from paid-provider opt-in gates.
-This records the planned work, not a claim that Ollama acceptance has passed.
-
-These checks cover separate layers; passing one layer does not certify another:
-
 | Layer | Evidence | External calls |
 | --- | --- | --- |
 | Contracts, guards, storage and races | Python/.NET regression suites and disposable PostgreSQL/RabbitMQ | Test infrastructure only |
 | Real browser lifecycle | `npm run test:agent-browser` in the frontend | Loopback HTTP/WebSocket fixture only; external requests blocked |
+| GPT-6 Luna generation and usage | `python -m pytest tests/live/test_openai_luna_generation.py -q` | One Responses request with explicit paid-provider opt-in |
 | Grounding verifier quality | `python tools/evaluate_grounding.py --scope verifier` | Explicit paid-provider opt-in required |
 | Generated answers and retrieval | `python tools/evaluate_grounding.py --scope full-pipeline` | Explicit paid opt-in plus dedicated disposable PostgreSQL and real embeddings |
 | EC2 capacity and operational objectives | `tools/operational_acceptance.py` with measured target evidence | Tool itself sends no traffic and performs no deployment |

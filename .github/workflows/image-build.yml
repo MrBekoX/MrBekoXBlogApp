@@ -245,13 +245,54 @@ jobs:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
       - name: Publish the exact scanned release to the canonical GHCR repository
+        id: publish_release
         env:
           RELEASE_TAG: ${{ inputs.release_tag }}
           IMAGE_REPOSITORY: ${{ needs.build.outputs.image_repository }}
+          EXPECTED_API_ID: ${{ needs.build.outputs.api_image_id }}
+          EXPECTED_AGENT_ID: ${{ needs.build.outputs.agent_image_id }}
+          EXPECTED_WEB_ID: ${{ needs.build.outputs.web_image_id }}
         run: |
+          set -euo pipefail
+          refs="$RUNNER_TEMP/verified-release-refs.tsv"
+          : > "$refs"
           for component in api agent web; do
-            docker push "$IMAGE_REPOSITORY:$component-$RELEASE_TAG"
+            tag="$component-$RELEASE_TAG"
+            image="$IMAGE_REPOSITORY:$tag"
+            push_log="$RUNNER_TEMP/$component-push.log"
+            docker push "$image" 2>&1 | tee "$push_log"
+            # Use this push's registry digest, without resolving a mutable tag again.
+            digest=$(awk -v tag="$tag:" '$1 == tag && $2 == "digest:" && $4 == "size:" { print $3 }' "$push_log")
+            if [[ ! "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+              echo "Expected exactly one registry digest for $component" >&2
+              exit 1
+            fi
+            immutable="$IMAGE_REPOSITORY@$digest"
+            docker pull --platform linux/amd64 "$immutable"
+            actual_id=$(docker image inspect --format '{{.Id}}' "$immutable")
+            expected_var="EXPECTED_${component^^}_ID"
+            expected_id="${!expected_var}"
+            [[ "$actual_id" == "$expected_id" ]]
+            printf '%s\t%s@%s\n' "$component" "$image" "$digest" >> "$refs"
           done
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          directory = Path(os.environ["RUNNER_TEMP"])
+          images = dict(line.split("\t", 1) for line in (directory / "verified-release-refs.tsv").read_text().splitlines())
+          manifest = {"schema_version": 1, "revision": os.environ["GITHUB_SHA"],
+                      "release_tag": os.environ["RELEASE_TAG"], "images": images}
+          (directory / "release-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          PY
+      - name: Retain the verified release manifest for deployment and rollback
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-manifest-${{ inputs.release_tag }}
+          path: ${{ runner.temp }}/release-manifest.json
+          if-no-files-found: error
+          retention-days: 30
       - name: Remove ephemeral registry credentials
         if: always()
         run: docker logout ghcr.io

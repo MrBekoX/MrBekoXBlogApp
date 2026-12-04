@@ -2,6 +2,7 @@
 .env
 .env.*
 **/*.env
+**/.env.*
 **/private
 **/out
 **/feature-prompts

@@ -1,26 +1,17 @@
-using System.Buffers;
 using System.Buffers.Binary;
+using System.IO.Compression;
 using System.Reflection;
 using System.Text;
 using BlogApp.Core.Application.Common.Interfaces.Services;
 using BlogApp.Core.Domain.Exceptions;
 using BlogApp.Infrastructure.Services;
+using ImageMagick;
 using Microsoft.Extensions.FileProviders;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
-using SixLabors.ImageSharp;
-using SixLabors.ImageSharp.Formats;
-using SixLabors.ImageSharp.Formats.Gif;
-using SixLabors.ImageSharp.Formats.Jpeg;
-using SixLabors.ImageSharp.Formats.Png;
-using SixLabors.ImageSharp.Formats.Webp;
-using SixLabors.ImageSharp.Memory;
-using SixLabors.ImageSharp.Metadata.Profiles.Exif;
-using SixLabors.ImageSharp.Metadata.Profiles.Icc;
-using SixLabors.ImageSharp.Metadata.Profiles.Xmp;
-using SixLabors.ImageSharp.PixelFormats;
 using Xunit;
+using static BlogApp.Presentation.Api.Tests.Media.MediaWireFixtures;
 
 namespace BlogApp.Presentation.Api.Tests.Media;
 
@@ -52,13 +43,14 @@ public sealed class ImageProcessingSecurityTests
         Assert.EndsWith(convertToWebp ? ".webp" : extension, result.Url);
         var path = fixture.PathFor(result.Url);
         Assert.Equal(new FileInfo(path).Length, result.FileSize);
-        using var output = Image.Load(path);
-        Assert.Equal(new Size(64, 32), output.Size);
-        Assert.Equal(FormatName(convertToWebp ? ".webp" : extension),
-            Image.DetectFormat(path).Name.ToLowerInvariant());
+        AssertImageFormat(File.ReadAllBytes(path), convertToWebp ? ".webp" : extension);
+        using var output = new MagickImage(path);
+        Assert.Equal((64u, 32u), (output.Width, output.Height));
         Assert.NotNull(result.ThumbnailUrl);
-        using var thumbnail = Image.Load(fixture.PathFor(result.ThumbnailUrl!));
-        Assert.Equal(new Size(400, 300), thumbnail.Size);
+        var thumbnailPath = fixture.PathFor(result.ThumbnailUrl!);
+        AssertImageFormat(File.ReadAllBytes(thumbnailPath), convertToWebp ? ".webp" : ".jpg");
+        using var thumbnail = new MagickImage(thumbnailPath);
+        Assert.Equal((400u, 300u), (thumbnail.Width, thumbnail.Height));
         Assert.EndsWith(convertToWebp ? ".webp" : ".jpg", result.ThumbnailUrl!);
     }
 
@@ -66,34 +58,103 @@ public sealed class ImageProcessingSecurityTests
     public async Task Resize_PreservesAspectRatioBeforeCreatingCropThumbnail()
     {
         using var fixture = new StorageFixture();
-        using var image = new Image<Rgba32>(800, 400, Color.CornflowerBlue.ToPixel<Rgba32>());
-        using var source = Encode(image, new PngEncoder());
+        using var source = new MemoryStream(Png(800, 400, [100, 149, 237, 255]));
 
         var result = await fixture.Service.UploadImageAsync(source, "wide.png",
             new ImageUploadOptions { MaxWidth = 200, MaxHeight = 200 });
 
         Assert.Equal(200, result.Width);
         Assert.Equal(100, result.Height);
-        using var thumbnail = Image.Load(fixture.PathFor(result.ThumbnailUrl!));
-        Assert.Equal(new Size(400, 300), thumbnail.Size);
+        using var thumbnail = new MagickImage(fixture.PathFor(result.ThumbnailUrl!));
+        Assert.Equal((400u, 300u), (thumbnail.Width, thumbnail.Height));
     }
 
     [Fact]
-    public async Task OriginalSixteenBitPng_RetainsPrecisionAndAlpha()
+    public async Task Upload_PublicUrlResolvesToFileAndMissingPathsRemainAbsent()
     {
         using var fixture = new StorageFixture();
-        var pixel = new Rgba64(1001, 2002, 3003, 4004);
-        using var image = new Image<Rgba64>(8, 6, pixel);
-        using var source = Encode(image,
-            new PngEncoder { BitDepth = PngBitDepth.Bit16, ColorType = PngColorType.RgbWithAlpha });
+        using var source = new MemoryStream(CreateStill(".png"));
+
+        var result = await fixture.Service.UploadImageAsync(source, "canonical.png",
+            new ImageUploadOptions { GenerateThumbnail = false });
+
+        Assert.True(await fixture.Service.ExistsAsync(result.Url));
+        Assert.False(await fixture.Service.ExistsAsync("/uploads"));
+        Assert.False(await fixture.Service.ExistsAsync("/uploads/images/missing.webp"));
+    }
+
+    [Theory]
+    [InlineData(8, 6, false)]
+    [InlineData(4096, 3072, false)]
+    [InlineData(4096, 3072, true)]
+    public async Task SixteenBitPng_PreservesPrecisionOrResizesWithinTheCache(int width, int height, bool convert)
+    {
+        using var fixture = new StorageFixture();
+        ushort[] pixel = [1001, 2002, 3003, 4004];
+        var bigEndianSamples = new byte[8];
+        for (var index = 0; index < pixel.Length; index++)
+            BinaryPrimitives.WriteUInt16BigEndian(bigEndianSamples.AsSpan(index * 2), pixel[index]);
+        using var source = new MemoryStream(Png(width, height, bigEndianSamples, depth: 16));
 
         var result = await fixture.Service.UploadImageAsync(source, "precision.png",
+            convert
+                ? new ImageUploadOptions { GenerateThumbnail = false }
+                : new ImageUploadOptions { ConvertToWebP = false, GenerateThumbnail = false, MaxWidth = width, MaxHeight = height });
+
+        var output = File.ReadAllBytes(fixture.PathFor(result.Url));
+        if (convert)
+        {
+            Assert.Equal((1440, 1080), (result.Width, result.Height));
+            using var resized = new MagickImage(output, MagickFormat.WebP);
+            using var pixels = resized.GetPixels();
+            Assert.InRange(pixels.GetPixel(0, 0).GetChannel(3), (ushort)3855, (ushort)4369);
+        }
+        else
+        {
+            Assert.Equal((width, height), (result.Width, result.Height));
+            Assert.Equal(pixel, ReadFirstPngPixel(output, expectedDepth: 16));
+        }
+        Assert.Null(result.ThumbnailUrl);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task OpaqueSixteenBitPng_PreservesSamplePrecision(bool grayscale)
+    {
+        using var fixture = new StorageFixture();
+        ushort[] samples = grayscale ? [12345] : [1001, 2002, 3003];
+        var bigEndianSamples = new byte[samples.Length * 2];
+        for (var index = 0; index < samples.Length; index++)
+            BinaryPrimitives.WriteUInt16BigEndian(bigEndianSamples.AsSpan(index * 2), samples[index]);
+        using var source = new MemoryStream(Png(8, 6, bigEndianSamples, depth: 16, colorType: grayscale ? (byte)0 : (byte)2));
+
+        var result = await fixture.Service.UploadImageAsync(source, "opaque-precision.png",
             new ImageUploadOptions { ConvertToWebP = false, GenerateThumbnail = false });
 
-        using var output = Image.Load<Rgba64>(fixture.PathFor(result.Url));
-        Assert.Equal(PngBitDepth.Bit16, output.Metadata.GetPngMetadata().BitDepth);
-        Assert.Equal(pixel, output[0, 0]);
-        Assert.Null(result.ThumbnailUrl);
+        var output = File.ReadAllBytes(fixture.PathFor(result.Url));
+        Assert.Equal(16, PngChunks(output)[0].Data[8]);
+        using var image = new MagickImage(output, MagickFormat.Png);
+        Assert.False(image.HasAlpha);
+        using var pixels = image.GetPixels();
+        var actual = pixels.GetPixel(0, 0);
+        for (uint index = 0; index < samples.Length; index++)
+            Assert.Equal(samples[index], actual.GetChannel(index));
+    }
+
+    [Fact]
+    public async Task NearPixelLimitGif_CoalescesWithoutRetainingTwoSequences()
+    {
+        using var fixture = new StorageFixture();
+        var milliseconds = Enumerable.Range(1, 28).Select(i => (i % 3 + 1) * 100).ToArray();
+        using var source = new MemoryStream(Gif(640, 512, milliseconds, transparent: true));
+
+        var result = await fixture.Service.UploadImageAsync(source, "near-limit.gif");
+
+        Assert.Equal((640, 512), (result.Width, result.Height));
+        var expected = milliseconds.Select(delay => (double)delay).ToArray();
+        Assert.Equal(expected, ReadWebpAnimation(File.ReadAllBytes(fixture.PathFor(result.Url))).Milliseconds);
+        Assert.Equal(expected, ReadWebpAnimation(File.ReadAllBytes(fixture.PathFor(result.ThumbnailUrl!))).Milliseconds);
     }
 
     [Theory]
@@ -102,18 +163,16 @@ public sealed class ImageProcessingSecurityTests
     public async Task TransparentInputs_RetainAlphaWhenConvertedToWebp(string extension)
     {
         using var fixture = new StorageFixture();
-        using var image = new Image<Rgba32>(16, 16, new Rgba32(20, 40, 80, 255));
-        image[0, 0] = new Rgba32(255, 0, 0, 0);
-        image[1, 0] = new Rgba32(0, 255, 0, 128);
-        using var source = Encode(image, EncoderFor(extension));
+        using var source = new MemoryStream(Still(extension, 16, 16, alpha: true));
 
         var result = await fixture.Service.UploadImageAsync(source, "alpha" + extension,
             new ImageUploadOptions { GenerateThumbnail = false });
 
-        using var output = Image.Load<Rgba32>(fixture.PathFor(result.Url));
-        Assert.Equal((byte)0, output[0, 0].A);
-        Assert.Equal((byte)128, output[1, 0].A);
-        Assert.Equal((byte)255, output[15, 15].A);
+        using var output = new MagickImage(fixture.PathFor(result.Url));
+        using var pixels = output.GetPixels();
+        Assert.Equal((ushort)0, pixels.GetPixel(0, 0).GetChannel(3));
+        Assert.Equal((ushort)(128 * 257), pixels.GetPixel(1, 0).GetChannel(3));
+        Assert.Equal(ushort.MaxValue, pixels.GetPixel(15, 15).GetChannel(3));
     }
 
     [Theory]
@@ -131,15 +190,13 @@ public sealed class ImageProcessingSecurityTests
         var result = await fixture.Service.UploadImageAsync(source, "animation" + extension,
             new ImageUploadOptions { ConvertToWebP = convertToWebp });
 
-        using var output = Image.Load(fixture.PathFor(result.Url));
-        Assert.Equal(3, output.Frames.Count);
+        var output = File.ReadAllBytes(fixture.PathFor(result.Url));
         var outputExtension = convertToWebp ? ".webp" : extension;
         Assert.Equal(new double[] { 100, 200, 300 }, FrameDurations(output, outputExtension));
         if (convertToWebp)
         {
-            Assert.Equal((ushort)0, output.Metadata.GetWebpMetadata().RepeatCount);
-            using var thumbnail = Image.Load(fixture.PathFor(result.ThumbnailUrl!));
-            Assert.Equal(3, thumbnail.Frames.Count);
+            Assert.Equal(0, ReadWebpAnimation(output).LoopCount);
+            var thumbnail = File.ReadAllBytes(fixture.PathFor(result.ThumbnailUrl!));
             Assert.Equal(new double[] { 100, 200, 300 }, FrameDurations(thumbnail, ".webp"));
         }
     }
@@ -156,8 +213,8 @@ public sealed class ImageProcessingSecurityTests
         var result = await fixture.Service.UploadImageAsync(source, "allowed" + extension,
             new ImageUploadOptions { GenerateThumbnail = false });
 
-        using var output = Image.Load(fixture.PathFor(result.Url));
-        Assert.Equal(100, output.Frames.Count);
+        var output = File.ReadAllBytes(fixture.PathFor(result.Url));
+        Assert.Equal(100, ReadWebpAnimation(output).Milliseconds.Length);
     }
 
     [Theory]
@@ -199,8 +256,125 @@ public sealed class ImageProcessingSecurityTests
         var result = await fixture.Service.UploadImageAsync(source, "default-frame.png",
             new ImageUploadOptions { GenerateThumbnail = false });
 
-        using var output = Image.Load(fixture.PathFor(result.Url));
-        Assert.Equal(storedFrames, output.Frames.Count);
+        var output = File.ReadAllBytes(fixture.PathFor(result.Url));
+        Assert.Equal(storedFrames, ReadWebpAnimation(output).Milliseconds.Length);
+    }
+
+    [Fact]
+    public async Task OriginalApng_PreservesNonParticipatingDefaultAndPlayback()
+    {
+        using var fixture = new StorageFixture();
+        using var source = new MemoryStream(Apng(4, 4, [0, 1, 7], defaultParticipates: false,
+            loopCount: 3, delayDenominator: 240));
+
+        var result = await fixture.Service.UploadImageAsync(source, "separate-default.png",
+            new ImageUploadOptions { ConvertToWebP = false, GenerateThumbnail = false });
+
+        var bytes = File.ReadAllBytes(fixture.PathFor(result.Url));
+        var output = ReadApng(bytes);
+        Assert.Equal(3, output.StoredFrames);
+        Assert.False(output.DefaultParticipates);
+        Assert.Equal(3, output.LoopCount);
+        Assert.Equal(new[] { 1000d / 240, 7000d / 240 }, output.Milliseconds);
+        var defaultImage = ReadFirstPngPixel(bytes, expectedDepth: 8);
+        Assert.Equal(new ushort[] { 200, 20, 10, 255 }, defaultImage);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AnimatedWebp_PreservesSubTenMillisecondAndRepeatedFrames(bool convertToWebp)
+    {
+        using var fixture = new StorageFixture();
+        using var source = new MemoryStream(Webp(4, 4, [0, 1, 9, 40], loopCount: 3, repeatPixels: true));
+
+        var result = await fixture.Service.UploadImageAsync(source, "identical-frames.webp",
+            new ImageUploadOptions { ConvertToWebP = convertToWebp });
+
+        var output = ReadWebpAnimation(File.ReadAllBytes(fixture.PathFor(result.Url)));
+        Assert.Equal(3, output.LoopCount);
+        Assert.Equal(new double[] { 0, 1, 9, 40 }, output.Milliseconds);
+        if (convertToWebp)
+        {
+            var thumbnail = ReadWebpAnimation(File.ReadAllBytes(fixture.PathFor(result.ThumbnailUrl!)));
+            Assert.Equal(output.LoopCount, thumbnail.LoopCount);
+            Assert.Equal(output.Milliseconds, thumbnail.Milliseconds);
+        }
+    }
+
+    [Fact]
+    public async Task OriginalGif_RemovesCommentAndPreservesAlternateFiniteLoop()
+    {
+        using var fixture = new StorageFixture();
+        const string comment = "Benign private comment fixture";
+        var input = Gif(4, 4, [100, 200, 300], loopCount: 5, loopExtension: "ANIMEXTS1.0", comment: comment);
+        var commentBytes = Encoding.ASCII.GetBytes(comment);
+        Assert.True(input.AsSpan().IndexOf(commentBytes) >= 0);
+        Assert.Equal(5, ReadGifAnimation(input).LoopCount);
+        using var source = new MemoryStream(input);
+
+        var result = await fixture.Service.UploadImageAsync(source, "finite-loop.gif",
+            new ImageUploadOptions { ConvertToWebP = false, GenerateThumbnail = false });
+
+        var bytes = File.ReadAllBytes(fixture.PathFor(result.Url));
+        var playback = ReadGifAnimation(bytes);
+        Assert.Equal("image/gif", result.ContentType);
+        Assert.Equal(5, playback.LoopCount);
+        Assert.Equal(new double[] { 100, 200, 300 }, playback.Milliseconds);
+        Assert.Equal(-1, bytes.AsSpan().IndexOf(commentBytes));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AnimatedWebp_CoalescesOffsetReplacementAndBackgroundDisposal(bool convertToWebp)
+    {
+        using var fixture = new StorageFixture();
+        var input = PartialWebp();
+        using var donor = new MagickImage(StandaloneWebpFrame(input, 1));
+        Assert.Equal((20, 200, 10, 128), Rgba(donor, 0, 0));
+        using var source = new MemoryStream(input);
+
+        var result = await fixture.Service.UploadImageAsync(source, "partial-update.webp",
+            new ImageUploadOptions { ConvertToWebP = convertToWebp, GenerateThumbnail = false });
+
+        Assert.Equal((4, 4), (result.Width, result.Height));
+        var path = fixture.PathFor(result.Url);
+        var bytes = File.ReadAllBytes(path);
+        var playback = ReadWebpAnimation(bytes);
+        Assert.Equal(2, playback.LoopCount);
+        Assert.Equal(new double[] { 100, 200, 300 }, playback.Milliseconds);
+        foreach (var frame in ReadWebpChunks(bytes).Where(chunk => chunk.AsSpan(0, 4).SequenceEqual("ANMF"u8)))
+            Assert.Equal(new byte[] { 0, 0, 0, 0, 0, 0, 3, 0, 0, 3, 0, 0 }, frame.AsSpan(8, 12).ToArray());
+
+        // Decode stored frame payloads as still images so the assertion does not
+        // depend on how an animation reader itself composites the frames.
+        using var second = new MagickImage(StandaloneWebpFrame(bytes, 1));
+        using var third = new MagickImage(StandaloneWebpFrame(bytes, 2));
+        var untouched = Rgba(second, 0, 0);
+        var replaced = Rgba(second, 2, 2);
+        var updated = Rgba(third, 0, 0);
+        Assert.Equal(255, untouched.A);
+        Assert.True(untouched.R > untouched.G);
+        Assert.Equal(128, replaced.A); // The frame replaces rather than blending with the red background.
+        Assert.True(replaced.G > replaced.R);
+        Assert.Equal(255, updated.A);
+        Assert.True(updated.B > updated.R);
+        Assert.Equal(0, Rgba(third, 2, 2).A); // Background disposal clears the previous update.
+        if (!convertToWebp)
+        {
+            Assert.Equal((200, 20, 10, 255), untouched);
+            Assert.Equal((20, 200, 10, 128), replaced);
+            Assert.Equal((20, 10, 200, 255), updated);
+        }
+
+        static (int R, int G, int B, int A) Rgba(IMagickImage<ushort> frame, int x, int y)
+        {
+            using var pixels = frame.GetPixels();
+            var pixel = pixels.GetPixel(x, y);
+            int Channel(uint index) => (pixel.GetChannel(index) + 128) / 257;
+            return (Channel(0), Channel(1), Channel(2), frame.HasAlpha ? Channel(3) : 255);
+        }
     }
 
     [Fact]
@@ -342,11 +516,7 @@ public sealed class ImageProcessingSecurityTests
     public async Task CanvasLimits_RejectValidOversizedImagesBeforeSaving(int width, int height)
     {
         using var fixture = new StorageFixture();
-        byte[] encoded;
-        using (var image = new Image<Rgba32>(width, height))
-        using (var buffer = Encode(image, new PngEncoder()))
-            encoded = buffer.ToArray();
-        using var source = new MemoryStream(encoded);
+        using var source = new MemoryStream(Png(width, height, [0, 0, 0, 255]));
 
         var error = await Assert.ThrowsAsync<ValidationException>(() =>
             fixture.Service.UploadImageAsync(source, "oversized.png",
@@ -354,6 +524,26 @@ public sealed class ImageProcessingSecurityTests
 
         Assert.Contains("File", error.Errors.Keys);
         fixture.AssertNoImages();
+    }
+
+    [Theory]
+    [InlineData(16384, 1)]
+    [InlineData(1, 16384)]
+    public async Task CanvasLimits_AcceptTheDocumentedInclusiveDimension(int width, int height)
+    {
+        using var fixture = new StorageFixture();
+        using var source = new MemoryStream(Png(width, height, [40, 80, 120, 255]));
+
+        var result = await fixture.Service.UploadImageAsync(source, "dimension-limit.png",
+            new ImageUploadOptions
+            {
+                MaxWidth = width, MaxHeight = height, ConvertToWebP = false, GenerateThumbnail = false
+            });
+
+        Assert.Equal((width, height), (result.Width, result.Height));
+        var header = PngChunks(File.ReadAllBytes(fixture.PathFor(result.Url)))[0].Data;
+        Assert.Equal((uint)width, BinaryPrimitives.ReadUInt32BigEndian(header));
+        Assert.Equal((uint)height, BinaryPrimitives.ReadUInt32BigEndian(header.AsSpan(4)));
     }
 
     [Fact]
@@ -389,30 +579,28 @@ public sealed class ImageProcessingSecurityTests
     }
 
     [Fact]
-    public void ActiveBufferAccounting_EnforcesLiveBudgetAndReleasesReservations()
+    public async Task ActiveProcessing_EnforcesNativeCapsAndRestoresPreviousLimits()
     {
-        const int mib = 1024 * 1024;
-        var inner = new TrackingAllocator();
-        var type = typeof(FileStorageService).Assembly.GetType(
-            "BlogApp.Infrastructure.Services.Helpers.ImageProcessingSecurity+AccountingMemoryAllocator", throwOnError: true)!;
-        var allocator = (MemoryAllocator)Activator.CreateInstance(type,
-            BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, binder: null,
-            args: [inner], culture: null)!;
-        var first = allocator.Allocate<byte>(80 * mib);
-
-        Assert.Throws<InvalidMemoryOperationException>(() => allocator.Allocate<byte>(49 * mib));
-        Assert.Equal(1, inner.SuccessfulAllocations);
-        first.Dispose();
-        first.Dispose();
-        Assert.Equal(1, inner.ReleasedAllocations);
-        using (var fullBudget = allocator.Allocate<byte>(128 * mib))
-            Assert.Throws<InvalidMemoryOperationException>(() => allocator.Allocate<byte>(1));
-
-        // A failed backing allocation must release its reservation before the next request.
-        inner.FailNextAllocation = true;
-        Assert.Throws<InvalidMemoryOperationException>(() => allocator.Allocate<byte>(80 * mib));
-        using var recovered = allocator.Allocate<byte>(128 * mib);
-        Assert.Equal(3, inner.SuccessfulAllocations);
+        const ulong memoryLimit = 128 * 1024 * 1024;
+        var initial = ReadNativeLimits();
+        var policy = typeof(FileStorageService).Assembly.GetType(
+            "BlogApp.Infrastructure.Services.Helpers.ImageProcessingSecurity", throwOnError: true)!;
+        var enter = policy.GetMethod("EnterAsync", BindingFlags.NonPublic | BindingFlags.Static)!;
+        var pending = (Task)enter.Invoke(null, [CancellationToken.None])!;
+        await pending;
+        using ((IDisposable)pending.GetType().GetProperty("Result")!.GetValue(pending)!)
+        {
+            var active = ReadNativeLimits();
+            Assert.Equal(Math.Min(initial.Memory, memoryLimit), active.Memory);
+            Assert.Equal(Math.Min(initial.Request, memoryLimit), active.Request);
+            Assert.Equal(0ul, active.Disk);
+            Assert.Equal(Math.Min(initial.Area, 12ul * 1024 * 1024 + 1), active.Area);
+            Assert.Equal(Math.Min(initial.Width, 16385ul), active.Width);
+            Assert.Equal(Math.Min(initial.Height, 16385ul), active.Height);
+            Assert.Equal(Math.Min(initial.Frames, 101ul), active.Frames);
+            Assert.Equal(1ul, active.Threads);
+        }
+        Assert.Equal(initial, ReadNativeLimits());
     }
 
     [Theory]
@@ -449,6 +637,23 @@ public sealed class ImageProcessingSecurityTests
 
         var error = await Assert.ThrowsAsync<ValidationException>(() =>
             fixture.Service.UploadImageAsync(source, filename));
+
+        Assert.Contains("File", error.Errors.Keys);
+        fixture.AssertNoImages();
+    }
+
+    [Theory]
+    [InlineData(".png", ".jpg")]
+    [InlineData(".jpg", ".gif")]
+    [InlineData(".gif", ".webp")]
+    [InlineData(".webp", ".png")]
+    public async Task Upload_DoesNotAcceptMismatchedExtensionForValidImageBytes(string encodedFormat, string claimedExtension)
+    {
+        using var fixture = new StorageFixture();
+        using var source = new MemoryStream(CreateStill(encodedFormat));
+
+        var error = await Assert.ThrowsAsync<ValidationException>(() =>
+            fixture.Service.UploadImageAsync(source, "wrong-format" + claimedExtension));
 
         Assert.Contains("File", error.Errors.Keys);
         fixture.AssertNoImages();
@@ -520,91 +725,65 @@ public sealed class ImageProcessingSecurityTests
     public async Task Metadata_IsStrippedFromSavedOutputs(bool convertToWebp)
     {
         using var fixture = new StorageFixture();
-        using var image = new Image<Rgba32>(16, 16);
-        image.Metadata.ExifProfile = new ExifProfile();
-        image.Metadata.ExifProfile.SetValue(ExifTag.Software, "benign metadata fixture");
-        image.Metadata.XmpProfile = new XmpProfile(Encoding.UTF8.GetBytes(
-            "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"/></x:xmpmeta>"));
-        // A benign zero-tag ICC header exercises ordinary metadata stripping, not the ICC advisory.
-        image.Metadata.IccProfile = new IccProfile(CreateBenignIccHeader());
-        using var source = Encode(image, new PngEncoder());
-        using (var baseline = Image.Load(source.ToArray()))
-        {
-            Assert.NotNull(baseline.Metadata.ExifProfile);
-            Assert.NotNull(baseline.Metadata.XmpProfile);
-            Assert.NotNull(baseline.Metadata.IccProfile);
-        }
+        var png = Png(16, 16, [40, 80, 120, 255], metadata:
+        [
+            PngIccChunk(CreateBenignIccHeader()),
+            PngChunk("eXIf", [73, 73, 42, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+            PngChunk("iTXt", "XML:com.adobe.xmp\0\0\0\0\0<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"/>"u8)
+        ]);
+        var inputChunks = PngChunks(png);
+        Assert.Contains(inputChunks, chunk => chunk.Type == "eXIf");
+        Assert.Contains(inputChunks, chunk => chunk.Type == "iTXt");
+        Assert.Contains(inputChunks, chunk => chunk.Type == "iCCP");
+        using var source = new MemoryStream(png);
 
         var result = await fixture.Service.UploadImageAsync(source, "metadata.png",
             new ImageUploadOptions { ConvertToWebP = convertToWebp });
 
-        using var output = Image.Load(fixture.PathFor(result.Url));
-        using var thumbnail = Image.Load(fixture.PathFor(result.ThumbnailUrl!));
-        foreach (var saved in new[] { output, thumbnail })
-        {
-            Assert.Null(saved.Metadata.ExifProfile);
-            Assert.Null(saved.Metadata.XmpProfile);
-            Assert.Null(saved.Metadata.IccProfile);
-            Assert.Null(saved.Metadata.IptcProfile);
-        }
+        AssertMetadataAbsent(fixture.PathFor(result.Url));
+        AssertMetadataAbsent(fixture.PathFor(result.ThumbnailUrl!));
     }
 
     [Theory]
     [InlineData(".jpg")]
     [InlineData(".png")]
     [InlineData(".webp")]
-    public async Task PublicAdvisoryIccFixture_IsNeverParsedAndIsRemovedFromOutput(string extension)
+    public async Task BenignIccProfile_IsRemovedFromEachSupportedContainer(string extension)
     {
         using var fixture = new StorageFixture();
-        using var image = new Image<Rgba32>(8, 6, new Rgba32(40, 80, 120));
-        var rawProfile = CreatePublicAdvisoryIccProfile();
-        Assert.Equal(200, rawProfile.Length);
-        image.Metadata.IccProfile = new IccProfile(rawProfile);
-        // Raw construction and serialization do not access Entries. Never run a vulnerable parser baseline.
-        using var source = Encode(image, EncoderFor(extension));
+        using var source = new MemoryStream(StillWithIccProfile(extension));
 
-        var allocatedBefore = GC.GetTotalAllocatedBytes(precise: true);
-        var result = await fixture.Service.UploadImageAsync(source, "public-profile" + extension);
-        var allocated = GC.GetTotalAllocatedBytes(precise: true) - allocatedBefore;
+        var result = await fixture.Service.UploadImageAsync(source, "profile" + extension);
 
-        // The v3 CLUT Entries regression allocates about 115 MB from this tiny
-        // profile. Check the real protected path, not only its final metadata.
-        Assert.InRange(allocated, 0, 64L * 1024 * 1024);
-
-        using var output = Image.Load(fixture.PathFor(result.Url));
-        using var thumbnail = Image.Load(fixture.PathFor(result.ThumbnailUrl!));
-        Assert.Equal(new Size(8, 6), output.Size);
-        Assert.Null(output.Metadata.IccProfile);
-        Assert.Null(thumbnail.Metadata.IccProfile);
+        using var output = new MagickImage(fixture.PathFor(result.Url));
+        Assert.Equal((8u, 6u), (output.Width, output.Height));
+        AssertMetadataAbsent(fixture.PathFor(result.Url));
+        AssertMetadataAbsent(fixture.PathFor(result.ThumbnailUrl!));
     }
 
     [Fact]
-    public async Task Processing_DoesNotMutateGlobalImageSharpConfiguration()
+    public async Task Processing_RestoresGlobalNativeLimitsAfterSuccessfulUpload()
     {
-        var configuration = Configuration.Default;
-        var formats = configuration.ImageFormats.ToArray();
-        var allocator = configuration.MemoryAllocator;
-        var parallelism = configuration.MaxDegreeOfParallelism;
+        var initial = ReadNativeLimits();
         using var fixture = new StorageFixture();
         using var source = new MemoryStream(CreateStill(".png"));
 
         await fixture.Service.UploadImageAsync(source, "isolated.png",
             new ImageUploadOptions { GenerateThumbnail = false });
 
-        Assert.Same(configuration, Configuration.Default);
-        Assert.Same(allocator, configuration.MemoryAllocator);
-        Assert.Equal(parallelism, configuration.MaxDegreeOfParallelism);
-        Assert.Equal(formats, configuration.ImageFormats.ToArray());
+        Assert.Equal(initial, ReadNativeLimits());
     }
 
     [Fact]
     public async Task IoFailures_AreNotConvertedToValidationAndReleaseAdmission()
     {
+        var initial = ReadNativeLimits();
         using var fixture = new StorageFixture();
         using var failed = new ThrowingReadStream();
 
         await Assert.ThrowsAsync<IOException>(() => fixture.Service.UploadImageAsync(failed, "failed.png"));
         fixture.AssertNoImages();
+        Assert.Equal(initial, ReadNativeLimits());
         using var valid = new MemoryStream(CreateStill(".png"));
         var result = await fixture.Service.UploadImageAsync(valid, "recovery.png",
             new ImageUploadOptions { GenerateThumbnail = false });
@@ -658,59 +837,30 @@ public sealed class ImageProcessingSecurityTests
         Assert.True(File.Exists(fixture.PathFor(result.Url)));
     }
 
-    private static string FormatName(string extension) => extension == ".jpg" ? "jpeg" : extension[1..];
+    private static byte[] CreateStill(string extension) => Still(extension);
 
-    private static IImageEncoder EncoderFor(string extension) => extension switch
+    private static byte[] CreateAnimation(string extension, int frameCount,
+        bool animateRootFrame = true, bool includeXmp = false, int width = 4, int height = 4) =>
+        Animation(extension, frameCount, animateRootFrame, includeXmp, width, height);
+
+    private static double[] FrameDurations(byte[] body, string extension) => extension switch
     {
-        ".jpg" => new JpegEncoder(),
-        ".png" => new PngEncoder(),
-        ".gif" => new GifEncoder(),
-        ".webp" => new WebpEncoder { FileFormat = WebpFileFormatType.Lossless },
+        ".gif" => ReadGifAnimation(body).Milliseconds,
+        ".png" => ReadApng(body).Milliseconds,
+        ".webp" => ReadWebpAnimation(body).Milliseconds,
         _ => throw new ArgumentOutOfRangeException(nameof(extension))
     };
 
-    private static MemoryStream Encode(Image image, IImageEncoder encoder)
+    private static void AssertImageFormat(byte[] bytes, string extension)
     {
-        var stream = new MemoryStream();
-        image.Save(stream, encoder);
-        stream.Position = 0;
-        return stream;
-    }
-
-    private static byte[] CreateStill(string extension)
-    {
-        using var image = new Image<Rgba32>(64, 32, new Rgba32(30, 100, 180, 255));
-        using var stream = Encode(image, EncoderFor(extension));
-        return stream.ToArray();
-    }
-
-    private static byte[] CreateAnimation(string extension, int frameCount,
-        bool animateRootFrame = true, bool includeXmp = false, int width = 4, int height = 4)
-    {
-        using var image = new Image<Rgba32>(width, height, new Rgba32(200, 20, 10));
-        for (var index = 1; index < frameCount; index++)
+        Assert.True(extension switch
         {
-            using var next = new Image<Rgba32>(width, height,
-                new Rgba32((byte)(index * 37), (byte)(index * 71), (byte)(index * 113)));
-            image.Frames.AddFrame(next.Frames.RootFrame);
-        }
-        image.Metadata.GetGifMetadata().RepeatCount = 0;
-        image.Metadata.GetPngMetadata().RepeatCount = 0;
-        image.Metadata.GetPngMetadata().AnimateRootFrame = animateRootFrame;
-        image.Metadata.GetWebpMetadata().RepeatCount = 0;
-        if (includeXmp)
-            image.Metadata.XmpProfile = new XmpProfile(Encoding.UTF8.GetBytes(
-                "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"/>"));
-        for (var index = 0; index < frameCount; index++)
-        {
-            var delay = index % 3 + 1;
-            var metadata = image.Frames[index].Metadata;
-            metadata.GetGifMetadata().FrameDelay = delay * 10;
-            metadata.GetPngMetadata().FrameDelay = new Rational((uint)delay, 10);
-            metadata.GetWebpMetadata().FrameDelay = (uint)(delay * 100);
-        }
-        using var stream = Encode(image, EncoderFor(extension));
-        return stream.ToArray();
+            ".jpg" => bytes.AsSpan().StartsWith(new byte[] { 0xff, 0xd8, 0xff }),
+            ".png" => bytes.AsSpan().StartsWith(new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 }),
+            ".gif" => bytes.AsSpan().StartsWith("GIF87a"u8) || bytes.AsSpan().StartsWith("GIF89a"u8),
+            ".webp" => bytes.AsSpan().StartsWith("RIFF"u8) && bytes.AsSpan(8).StartsWith("WEBP"u8),
+            _ => false
+        }, $"Expected encoded {extension} content.");
     }
 
     private static byte[] InterleaveWebpXmp(byte[] bytes)
@@ -721,69 +871,73 @@ public sealed class ImageProcessingSecurityTests
         var firstFrame = chunks.FindIndex(chunk => chunk.AsSpan(0, 4).SequenceEqual("ANMF"u8));
         Assert.True(firstFrame >= 0);
         chunks.Insert(firstFrame + 1, metadata);
-        using var reordered = new MemoryStream();
-        reordered.Write(bytes.AsSpan(0, 12));
-        foreach (var chunk in chunks) reordered.Write(chunk);
-        return reordered.ToArray();
+        return RebuildWebp(chunks);
     }
 
-    private static List<byte[]> ReadWebpChunks(byte[] bytes)
+    private static void AssertMetadataAbsent(string path)
     {
-        var chunks = new List<byte[]>();
-        for (var offset = 12; offset + 8 <= bytes.Length;)
+        var bytes = File.ReadAllBytes(path);
+        switch (Path.GetExtension(path))
         {
-            var length = (int)BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(offset + 4, 4));
-            var total = 8 + length + (length & 1);
-            chunks.Add(bytes.AsSpan(offset, total).ToArray());
-            offset += total;
+            case ".png":
+                Assert.DoesNotContain(PngChunks(bytes), chunk => chunk.Type is "iCCP" or "eXIf" ||
+                    chunk.Data.AsSpan().StartsWith("XML:com.adobe.xmp\0"u8));
+                break;
+            case ".webp":
+                Assert.DoesNotContain(ReadWebpChunks(bytes), chunk => chunk.AsSpan(0, 4).SequenceEqual("ICCP"u8) ||
+                    chunk.AsSpan(0, 4).SequenceEqual("EXIF"u8) || chunk.AsSpan(0, 4).SequenceEqual("XMP "u8));
+                break;
+            case ".jpg":
+                Assert.Equal(-1, bytes.AsSpan().IndexOf("ICC_PROFILE\0"u8));
+                Assert.Equal(-1, bytes.AsSpan().IndexOf("Exif\0\0"u8));
+                Assert.Equal(-1, bytes.AsSpan().IndexOf("http://ns.adobe.com/xap/1.0/\0"u8));
+                break;
+            default:
+                throw new InvalidDataException("Unexpected encoding in metadata test.");
         }
-        return chunks;
     }
 
-    private static byte[] WebpChunk(string tag, byte[] payload)
+    private static byte[] StillWithIccProfile(string extension)
     {
-        var bytes = new byte[8 + payload.Length + (payload.Length & 1)];
-        Encoding.ASCII.GetBytes(tag).CopyTo(bytes, 0);
-        BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(4, 4), (uint)payload.Length);
-        payload.CopyTo(bytes, 8);
-        return bytes;
-    }
-
-    private static byte[] RebuildWebp(IEnumerable<byte[]> chunks)
-    {
-        using var output = new MemoryStream();
-        output.Write("RIFF\0\0\0\0WEBP"u8);
-        foreach (var chunk in chunks) output.Write(chunk);
-        var bytes = output.ToArray();
-        BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(4, 4), (uint)(bytes.Length - 8));
-        return bytes;
-    }
-
-    private static uint PngCrc32(ReadOnlySpan<byte> bytes)
-    {
-        var crc = uint.MaxValue;
-        foreach (var value in bytes)
+        var profile = CreateBenignIccHeader();
+        if (extension == ".png")
+            return Png(8, 6, [40, 80, 120, 255], metadata: [PngIccChunk(profile)]);
+        var pixels = Still(extension, 8, 6);
+        if (extension == ".jpg")
         {
-            crc ^= value;
-            for (var bit = 0; bit < 8; bit++)
-                crc = (crc >> 1) ^ ((crc & 1) == 0 ? 0 : 0xedb88320u);
+            using var jpeg = new MemoryStream();
+            Span<byte> length = stackalloc byte[2];
+            BinaryPrimitives.WriteUInt16BigEndian(length, (ushort)(profile.Length + 16));
+            jpeg.Write(pixels.AsSpan(0, 2));
+            jpeg.Write(new byte[] { 0xff, 0xe2 });
+            jpeg.Write(length);
+            jpeg.Write("ICC_PROFILE\0\x01\x01"u8);
+            jpeg.Write(profile);
+            jpeg.Write(pixels.AsSpan(2));
+            return jpeg.ToArray();
         }
-        return ~crc;
+
+        var chunks = ReadWebpChunks(pixels);
+        chunks.RemoveAll(chunk => chunk.AsSpan(0, 4).SequenceEqual("VP8X"u8));
+        chunks.Insert(0, WebpChunk("ICCP", profile));
+        chunks.Insert(0, WebpChunk("VP8X", [0x20, 0, 0, 0, 7, 0, 0, 5, 0, 0]));
+        return RebuildWebp(chunks);
     }
 
-    private static double[] FrameDurations(Image image, string extension) =>
-        image.Frames.Select(frame => extension switch
-        {
-            ".gif" => frame.Metadata.GetGifMetadata().FrameDelay * 10d,
-            ".png" => frame.Metadata.GetPngMetadata().FrameDelay.ToDouble() * 1000,
-            ".webp" => frame.Metadata.GetWebpMetadata().FrameDelay,
-            _ => throw new ArgumentOutOfRangeException(nameof(extension))
-        }).ToArray();
+    private static byte[] PngIccChunk(byte[] profile)
+    {
+        using var chunk = new MemoryStream();
+        chunk.Write("TestProfile\0\0"u8);
+        using (var compressor = new ZLibStream(chunk, CompressionLevel.Fastest, leaveOpen: true))
+            compressor.Write(profile);
+        return PngChunk("iCCP", chunk.ToArray());
+    }
 
     private static byte[] CreateBenignIccHeader()
     {
         var data = new byte[132];
         BinaryPrimitives.WriteUInt32BigEndian(data, (uint)data.Length);
+        data[8] = 4;
         Encoding.ASCII.GetBytes("mntr").CopyTo(data, 12);
         Encoding.ASCII.GetBytes("RGB ").CopyTo(data, 16);
         Encoding.ASCII.GetBytes("XYZ ").CopyTo(data, 20);
@@ -791,36 +945,9 @@ public sealed class ImageProcessingSecurityTests
         return data;
     }
 
-    private static byte[] CreatePublicAdvisoryIccProfile()
-    {
-        // Exact 200-byte fixture described by BuildTruncatedProfile, lines 224-250:
-        // https://github.com/advisories/GHSA-gwg2-r3hj-4w44
-        var bytes = new byte[200];
-        void Write32(int offset, uint value) => BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(offset, 4), value);
-        void Write16(int offset, ushort value) => BinaryPrimitives.WriteUInt16BigEndian(bytes.AsSpan(offset, 2), value);
-        Write32(0, 200);
-        Encoding.ASCII.GetBytes("test").CopyTo(bytes, 4);
-        Write32(8, 0x04000000);
-        Write32(12, 0x6d6e7472);
-        Write32(16, 0x52474220);
-        Write32(20, 0x58595a20);
-        Encoding.ASCII.GetBytes("acsp").CopyTo(bytes, 36);
-        Write32(128, 1);
-        Write32(132, 0x41324230);
-        Write32(136, 144);
-        Write32(140, 56);
-        Write32(144, 0x6d706574);
-        Write16(152, 0);
-        Write16(154, 0);
-        Write32(156, 1);
-        Write32(160, 24);
-        Write32(164, 32);
-        Write32(168, 0x636c7574);
-        Write16(172, 15);
-        Write16(174, 15);
-        bytes.AsSpan(176, 15).Fill(3);
-        return bytes;
-    }
+    private static (ulong Memory, ulong Request, ulong Disk, ulong Area, ulong Width, ulong Height, ulong Frames, ulong Threads)
+        ReadNativeLimits() => (ResourceLimits.Memory, ResourceLimits.MaxMemoryRequest, ResourceLimits.Disk,
+            ResourceLimits.Area, ResourceLimits.Width, ResourceLimits.Height, ResourceLimits.ListLength, ResourceLimits.Thread);
 
     private sealed class StorageFixture : IDisposable
     {
@@ -852,36 +979,6 @@ public sealed class ImageProcessingSecurityTests
             if (!formatter(state, exception).StartsWith("Image uploaded:", StringComparison.Ordinal)) return;
             UploadWasLogged = true;
             cancellation.Cancel();
-        }
-    }
-
-    private sealed class TrackingAllocator : MemoryAllocator
-    {
-        public bool FailNextAllocation { get; set; }
-        public int SuccessfulAllocations { get; private set; }
-        public int ReleasedAllocations { get; private set; }
-        protected override int GetBufferCapacityInBytes() => 4 * 1024 * 1024;
-        public override IMemoryOwner<T> Allocate<T>(int length, AllocationOptions options = AllocationOptions.None)
-        {
-            if (FailNextAllocation)
-            {
-                FailNextAllocation = false;
-                throw new InvalidMemoryOperationException("Intentional backing allocation failure.");
-            }
-            SuccessfulAllocations++;
-            // Only reservation accounting is under test; no image algorithm consumes this owner.
-            return new TrackingOwner<T>(() => ReleasedAllocations++);
-        }
-        private sealed class TrackingOwner<T>(Action release) : IMemoryOwner<T>
-        {
-            private bool disposed;
-            public Memory<T> Memory => Memory<T>.Empty;
-            public void Dispose()
-            {
-                if (disposed) return;
-                disposed = true;
-                release();
-            }
         }
     }
 

@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 using BlogApp.Core.Application.Common.Interfaces.Data;
 using BlogApp.Core.Application.Common.Interfaces.Messaging;
@@ -182,18 +183,23 @@ public class AgentResultPresentationGuardTests : IAsyncLifetime
 
     public Task DisposeAsync() => Task.CompletedTask;
 
-    private static string ResultJson(params (Guid articleId, string kind)[] citations)
+    private static string ResultJson(params BlogPost[] articles)
     {
         var payload = new
         {
             selected_mode = "fast",
             source_scope = "article",
-            citations = citations.Select(c => new { kind = c.kind, article_id = c.articleId.ToString("D") }).ToArray(),
+            citations = articles.Select(article => new
+            {
+                kind = "article",
+                article_id = article.Id.ToString("D"),
+                article_revision = article.ContentRevision,
+            }).ToArray(),
         };
         return JsonSerializer.Serialize(payload);
     }
 
-    private async Task<AgentRun> SeedRunAsync(Guid? articleId, string resultJson)
+    private async Task<AgentRun> SeedRunAsync(BlogPost? article, string resultJson)
     {
         await using var context = _fixture.CreateContext();
         var run = new AgentRun
@@ -209,9 +215,12 @@ public class AgentResultPresentationGuardTests : IAsyncLifetime
             Language = "tr",
             ModePreference = "fast",
             BudgetProfile = "standard",
-            ArticleId = articleId,
+            ArticleId = article?.Id,
             ResultJson = resultJson,
-            ContextSnapshotJson = "{}", // jsonb kolon: boş string geçersiz JSON'dur
+            ContextSnapshotJson = article is null ? "{}" : JsonSerializer.Serialize(new
+            {
+                article_revision = article.ContentRevision.ToString(CultureInfo.InvariantCulture),
+            }),
             ContextSnapshotReference = "agent-run/turn/1",
             DeadlineAt = DateTime.UtcNow.AddMinutes(5),
             AcceptedAt = DateTime.UtcNow,
@@ -226,7 +235,7 @@ public class AgentResultPresentationGuardTests : IAsyncLifetime
     {
         var user = await _fixture.SeedUserAsync();
         var article = await _fixture.SeedPostAsync(user.Id, "Guard Published", PostStatus.Published);
-        var run = await SeedRunAsync(article.Id, ResultJson((article.Id, "article")));
+        var run = await SeedRunAsync(article, ResultJson(article));
 
         var guard = new AgentResultPresentationGuard(_fixture.CreateContext());
         var decision = await guard.CheckAsync(run.Id);
@@ -242,9 +251,7 @@ public class AgentResultPresentationGuardTests : IAsyncLifetime
         var user = await _fixture.SeedUserAsync();
         var published = await _fixture.SeedPostAsync(user.Id, "Guard Ok", PostStatus.Published);
         var unpublished = await _fixture.SeedPostAsync(user.Id, "Guard Unpublished", PostStatus.Draft);
-        var run = await SeedRunAsync(null, ResultJson(
-            (published.Id, "article"),
-            (unpublished.Id, "article")));
+        var run = await SeedRunAsync(null, ResultJson(published, unpublished));
 
         var guard = new AgentResultPresentationGuard(_fixture.CreateContext());
         var decision = await guard.CheckAsync(run.Id);
@@ -267,7 +274,7 @@ public class AgentResultPresentationGuardTests : IAsyncLifetime
             await context.SaveChangesAsync();
         }
 
-        var run = await SeedRunAsync(null, ResultJson((deleted.Id, "article")));
+        var run = await SeedRunAsync(null, ResultJson(deleted));
         var guard = new AgentResultPresentationGuard(_fixture.CreateContext());
         var decision = await guard.CheckAsync(run.Id);
 
@@ -288,7 +295,7 @@ public class AgentResultPresentationGuardTests : IAsyncLifetime
             await context.SaveChangesAsync();
         }
 
-        var run = await SeedRunAsync(archived.Id, "{}");
+        var run = await SeedRunAsync(archived, "{}");
         var guard = new AgentResultPresentationGuard(_fixture.CreateContext());
         var decision = await guard.CheckAsync(run.Id);
 
@@ -324,12 +331,30 @@ public class AgentResultPresentationGuardTests : IAsyncLifetime
         // (ör. dizi) bir snapshot'ta citations aranamaz; bağlam makalesi yine denetlenir.
         var user = await _fixture.SeedUserAsync();
         var published = await _fixture.SeedPostAsync(user.Id, "Guard Corrupt", PostStatus.Published);
-        var run = await SeedRunAsync(published.Id, "[]");
+        var run = await SeedRunAsync(published, "[]");
 
         var guard = new AgentResultPresentationGuard(_fixture.CreateContext());
         var decision = await guard.CheckAsync(run.Id);
 
         Assert.True(decision.IsPresentable);
         Assert.Contains(published.Id, decision.AvailableArticleIds);
+    }
+
+    [Fact]
+    public async Task CitationWithoutStoredRevision_IsContentUnavailableForPublishedArticle()
+    {
+        var user = await _fixture.SeedUserAsync();
+        var published = await _fixture.SeedPostAsync(user.Id, "Guard Unpinned", PostStatus.Published);
+        var result = JsonSerializer.Serialize(new
+        {
+            citations = new[] { new { kind = "article", article_id = published.Id.ToString("D") } },
+        });
+        var run = await SeedRunAsync(null, result);
+
+        await using var context = _fixture.CreateContext();
+        var decision = await new AgentResultPresentationGuard(context).CheckAsync(run.Id);
+
+        Assert.False(decision.IsPresentable);
+        Assert.Contains(published.Id, decision.UnavailableArticleIds);
     }
 }

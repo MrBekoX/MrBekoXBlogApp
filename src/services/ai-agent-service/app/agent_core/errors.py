@@ -44,6 +44,7 @@ class PortError(Exception):
         port: str | None = None,
         retryable: bool = False,
         usage_uncertain: bool = False,
+        retry_after_seconds: float | None = None,
     ) -> None:
         super().__init__(message)
         self.code = code
@@ -51,6 +52,8 @@ class PortError(Exception):
         self.port = port
         self.retryable = retryable
         self.usage_uncertain = usage_uncertain
+        # A zero hint requests normal backoff. None preserves legacy retry timing.
+        self.retry_after_seconds = retry_after_seconds
 
     def __str__(self) -> str:
         if self.port:

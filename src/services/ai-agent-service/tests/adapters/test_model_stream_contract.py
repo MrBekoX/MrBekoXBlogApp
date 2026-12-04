@@ -93,6 +93,16 @@ def test_unsupported_temperature_is_rejected_before_creating_a_client():
     assert provider._client is None
 
 
+def test_chat_reasoning_does_not_send_temperature():
+    settings = LlmProviderSettings.from_env({
+        "AGENT_LLM_API_KEY": "test-only", "AGENT_LLM_MODEL": "configured-model",
+        "AGENT_LLM_REASONING_EFFORT": "low",
+    })
+    body = OpenAiModelProvider(settings)._build_body(ModelRequest(prompt="Question", temperature=0))
+    assert body["reasoning_effort"] == "low"
+    assert "temperature" not in body
+
+
 def test_invalid_output_token_capability_fails_closed_without_echoing_the_value():
     with pytest.raises(PortError) as caught:
         LlmProviderSettings.from_env({
@@ -119,7 +129,7 @@ def test_invalid_output_token_capability_fails_closed_without_echoing_the_value(
     event(content()) + event(STOP) + event({"choices": [], "usage": {"prompt_tokens": True, "completion_tokens": 3}}),
     event(content()) + event(STOP) + event({"choices": [], "usage": {"prompt_tokens": -1, "completion_tokens": 3}}),
     event(STOP) + event("[DONE]"),
-    "data: " + "x" * (MAX_EVENT_BYTES + 1),
+    pytest.param("data: " + "x" * (MAX_EVENT_BYTES + 1), id="oversized-sse-event"),
 ])
 def test_invalid_or_incomplete_stream_never_returns_success(body):
     with pytest.raises(PortError) as caught:

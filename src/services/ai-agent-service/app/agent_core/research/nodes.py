@@ -74,7 +74,7 @@ from .models import (
     SourceLedgerEntry,
     SupportKind,
 )
-from .planning import build_sub_questions, extract_claims, iter_sentences
+from .planning import build_sub_questions, extract_claims, iter_sentences, question_focus_terms
 from .semantic import semantic_coverage, verify_relations
 from .report import (
     assemble_report,
@@ -726,6 +726,8 @@ def _question_sources(state: ResearchState, deps: ResearchDeps) -> list[Groundin
     """Extract bounded passages from successfully read, hash-checked pages."""
     context = state["context"]
     terms = set(salient_tokens(context.question.partition("?")[0], min_length=3))
+    snapshot = state.get("snapshot")
+    focus = question_focus_terms(context.question, snapshot.title if snapshot else "")
     min_overlap = min(deps.config.min_claim_overlap, len(terms))
     if not min_overlap:
         return []
@@ -742,16 +744,17 @@ def _question_sources(state: ResearchState, deps: ResearchDeps) -> list[Groundin
             continue
         if compute_content_hash(text) != entry.content_hash:
             continue
-        best: tuple[int, int, int] | None = None
+        best: tuple[int, int, int, int] | None = None
         for start, end, sentence in iter_sentences(text):
             if len(sentence) > 900:
                 continue
-            overlap = len(terms.intersection(salient_tokens(sentence, min_length=3)))
-            if overlap >= min_overlap and (best is None or overlap > best[0]):
-                best = overlap, start, end
+            tokens = set(salient_tokens(sentence, min_length=3))
+            score = len(focus & tokens), len(terms & tokens)
+            if score[1] >= min_overlap and (best is None or score > best[:2]):
+                best = *score, start, end
         if best is None:
             continue
-        _, start, end = best
+        _, _, start, end = best
         excerpt = text[max(0, start - 200):end + 250]
         evidence.append(GroundingEvidence(entry.source_id, excerpt, (entry.final_url,), allow_embedded_links=False))
         seen.add(entry.content_hash)
@@ -799,9 +802,16 @@ def make_report(deps: ResearchDeps) -> Callable[[ResearchState], Any]:
         question_sources = tuple(_question_sources(state, deps)) if web_question else ()
         if web_question and not question_sources:
             return {"draft_summary": ""}
+        system = build_research_system_prompt(context.language)
+        if web_question:
+            system += (
+                "\nAnswer the specific question directly using the requested external sources. "
+                "State only what the relevant passages establish. Avoid background about the product, "
+                "unrequested usage instructions, and commentary about the supplied passages or the article."
+            )
         request = ModelRequest(
             prompt=build_research_user_prompt(state, question_sources),
-            system=build_research_system_prompt(context.language),
+            system=system,
             metadata={"run_id": context.run_id, "flow": "article_research", "mode": deps.mode.value},
         )
 

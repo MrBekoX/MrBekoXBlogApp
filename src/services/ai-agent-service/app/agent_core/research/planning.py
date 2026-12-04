@@ -17,7 +17,7 @@ from ..models import ArticleSnapshot
 from ..qa.text import is_generic_question, salient_tokens
 from .models import ClaimRecord, ResearchFlowConfig
 
-__all__ = ["build_sub_questions", "extract_claims", "iter_sentences"]
+__all__ = ["build_sub_questions", "extract_claims", "iter_sentences", "question_focus_terms"]
 
 #: Cümle bölücü: satır sonu veya noktalama ile biter; önündeki boşluk yakalanır.
 _SENTENCE_RE = re.compile(r"\s*([^.!?\n]+[.!?]*)")
@@ -64,6 +64,12 @@ def iter_sentences(text: str) -> list[tuple[int, int, str]]:
     return sentences
 
 
+def question_focus_terms(question: str, title: str) -> set[str]:
+    """Keep terms that distinguish the requested topic from the article title."""
+    primary = set(salient_tokens(question.partition("?")[0], min_length=3))
+    return primary.difference(salient_tokens(title, min_length=3), _QUESTION_FRAMING)
+
+
 def extract_claims(
     snapshot: ArticleSnapshot,
     question: str,
@@ -78,8 +84,7 @@ def extract_claims(
     flow_config = config or ResearchFlowConfig()
     question_tokens = set(salient_tokens(fold_text(question), min_length=3))
     title_tokens = set(salient_tokens(fold_text(snapshot.title), min_length=3))
-    focus_tokens = set(salient_tokens(fold_text(question.partition("?")[0]), min_length=3))
-    focus_tokens -= title_tokens | _QUESTION_FRAMING
+    focus_tokens = question_focus_terms(question, snapshot.title)
     generic = is_generic_question(question)
     focused = (not generic and len(question_tokens & title_tokens) >= flow_config.min_claim_overlap
                and len(focus_tokens) >= flow_config.min_claim_overlap)

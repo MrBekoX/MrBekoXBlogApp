@@ -29,7 +29,13 @@ PLAN_MODE_STATEMENT = (
     "Claude Code Plan Mode, dosyalarda değişiklik yapmadan önce projeyi inceler ve bir uygulama planı hazırlar."
 )
 DOCS_URL = "https://code.claude.com/docs/en/common-workflows"
-DOCS_EXCERPT = "In Plan Mode, Claude Code explores the codebase and prepares an implementation plan without editing files."
+DOCS_EXCERPT = "In Plan Mode, the assistant explores the codebase and prepares an implementation plan without editing files."
+DOCS_OVERVIEW = "Claude Code offers an interactive terminal interface for software development workflows."
+DOCS_BACKGROUND = (
+    "The reference pages are grouped by audience and task. Readers may begin with the installation guide or browse "
+    "the glossary for definitions. Release notes are maintained separately and describe changes to published versions. "
+    "The support section lists frequently asked questions, links to troubleshooting articles and explains how to report an issue."
+)
 ANSWER = "Claude Code Plan Mode, dosyaları değiştirmeden kod tabanını inceler ve bir uygulama planı hazırlar."
 
 
@@ -68,13 +74,14 @@ def test_whole_article_summary_keeps_article_claims():
     assert sub_questions[0] == question and len(sub_questions) > 1
 
 
-@pytest.mark.parametrize(("question", "supports_question", "answers_all_parts"), [
-    (QUESTION, True, True),
-    (QUESTION, False, False),
-    (MULTI_PART_QUESTION, True, False),
-], ids=["official-quote", "unrelated-page", "only-first-part-answered"])
+@pytest.mark.parametrize(("question", "supports_question", "answers_all_parts", "earlier_boilerplate"), [
+    (QUESTION, True, True, False),
+    (QUESTION, False, False, False),
+    (MULTI_PART_QUESTION, True, False, False),
+    (QUESTION, True, True, True),
+], ids=["official-quote", "unrelated-page", "only-first-part-answered", "focus-outranks-earlier-boilerplate"])
 def test_unrelated_article_research_uses_only_web_evidence_that_answers_the_question(
-    monkeypatch, question, supports_question, answers_all_parts,
+    monkeypatch, question, supports_question, answers_all_parts, earlier_boilerplate,
 ):
     article = snapshot(MODS_BODY)
     context = ExecutionContext(run_id="question-scope", conversation_id="research", question=question, language="tr",
@@ -84,6 +91,10 @@ def test_unrelated_article_research_uses_only_web_evidence_that_answers_the_ques
     page_text = DOCS_EXCERPT if supports_question else (
         "Session history groups messages by date and exposes recent conversations on its home page."
     )
+    if earlier_boilerplate:
+        # Both sentences match two terms (Claude Code vs. Plan Mode). Keep the
+        # answer beyond the surrounding-window limit of the introductory match.
+        page_text = f"{DOCS_OVERVIEW}\n\n{DOCS_BACKGROUND}\n\n{page_text}"
     fetched: list[str] = []
     verified_quotes: list[str] = []
 
@@ -107,6 +118,8 @@ def test_unrelated_article_research_uses_only_web_evidence_that_answers_the_ques
             if supports_question:
                 assert DOCS_EXCERPT in request.prompt
                 assert MODS_STATEMENT not in request.prompt
+                if earlier_boilerplate:
+                    assert DOCS_OVERVIEW not in request.prompt
                 return response(ANSWER)
             return response("Okunan kaynak sorunun yanıtını içermiyor.")
 

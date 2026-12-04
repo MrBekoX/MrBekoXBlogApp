@@ -33,7 +33,9 @@ def main() -> None:
         "vhosts": [{"name": vhost}],
         "permissions": [
             {"user": "backend_svc", "vhost": vhost, "configure": "",
-             "write": r"^blog\.(agent\.commands|content\.events)$",
+             # RabbitMQ 4.3.1+ requires permission for passive v2 queue checks.
+             # Queue write permits those checks without granting consume or configure.
+             "write": r"^(blog\.(agent\.commands|content\.events)|agent\.(execute|control)\.v2\.q)$",
              "read": r"^backend\.agent\.events\.q(\.dlq)?$"},
             {"user": "agent_svc", "vhost": vhost, "configure": "",
              "write": r"^blog\.agent\.events$",

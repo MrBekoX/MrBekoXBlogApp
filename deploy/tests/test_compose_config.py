@@ -33,6 +33,8 @@ class ComposeConfigTests(unittest.TestCase):
             RABBITMQ_BACKEND_PASSWORD="b" * 32, RABBITMQ_AGENT_PASSWORD="a" * 32, RABBITMQ_DECLARER_PASSWORD="t" * 32,
             AUTHOR_PROFILE_HOST_DIR="/opt/blogapp-private/author-profile", ALB_TRUSTED_CIDRS="10.0.1.0/24,10.0.2.0/24",
             AGENT_LLM_API_MODE="responses", AGENT_LLM_REASONING_EFFORT="low",
+            AGENT_WEB_SEARCH_PROVIDER="openai", AGENT_MAX_WEB_SEARCH_CALLS="2",
+            AGENT_WEB_SEARCH_URL="", AGENT_WEB_SEARCH_API_KEY="",
             API_IMAGE_DIGEST="sha256:" + "1" * 64, AGENT_IMAGE_DIGEST="sha256:" + "2" * 64,
             WEB_IMAGE_DIGEST="sha256:" + "3" * 64)
         env.pop("AGENT_LLM_MODEL", None)
@@ -48,6 +50,8 @@ class ComposeConfigTests(unittest.TestCase):
         self.assertEqual(worker["AGENT_LLM_MODEL"], "gpt-6-luna")
         self.assertEqual(worker["AGENT_LLM_API_MODE"], "responses")
         self.assertEqual(worker["AGENT_LLM_REASONING_EFFORT"], "low")
+        self.assertEqual(worker["AGENT_WEB_SEARCH_PROVIDER"], "openai")
+        self.assertEqual(worker["AGENT_MAX_WEB_SEARCH_CALLS"], "2")
         env["AGENT_LLM_MODEL"] = ""
         config = self.render_config(DEPLOY / "docker-compose.prod.yml", env)
         self.assertEqual(preflight.validate_config(config), [])

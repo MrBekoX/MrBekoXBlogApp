@@ -90,6 +90,7 @@ public sealed class AcceptAgentRunCommandHandler(
         }
 
         var isWhoAmI = topic == AgentConversationTopics.WhoAmI;
+        var payloadHash = AgentRunIdempotencyHash.Compute(request, topic);
 
         // 2) Makale erişimi: yalnız yayımlanmış makale kabul edilir (silinmişler query filter ile dışarıda).
         BlogPost? article = null;
@@ -98,14 +99,18 @@ public sealed class AcceptAgentRunCommandHandler(
             article = await dbContext.Posts
                 .AsNoTracking()
                 .FirstOrDefaultAsync(p => p.Id == articleId, cancellationToken);
-            if (article is null)
+            if (article is null || article.Status != PostStatus.Published)
             {
-                return Result<AgentRunAcceptedDto>.Failure(Error.NotFound("Makale bulunamadı."));
-            }
+                // A retry returns the prior receipt. Publication is still required for new work.
+                var existing = await FindExistingRunAsync(ownerKey, request.IdempotencyKey, cancellationToken);
+                if (existing is not null)
+                {
+                    return ResolveReplay(existing, request, payloadHash);
+                }
 
-            if (article.Status != PostStatus.Published)
-            {
-                return Result<AgentRunAcceptedDto>.Failure(Error.Forbidden("Makale şu an agent sorularına açık değil."));
+                return Result<AgentRunAcceptedDto>.Failure(article is null
+                    ? Error.NotFound("Makale bulunamadı.")
+                    : Error.Forbidden("Makale şu an agent sorularına açık değil."));
             }
         }
 
@@ -139,7 +144,6 @@ public sealed class AcceptAgentRunCommandHandler(
             capabilityError = Error.Unavailable(WhoAmIDisabledMessage);
         }
 
-        var payloadHash = AgentRunIdempotencyHash.Compute(request, topic);
         var occurredAt = DateTimeOffset.UtcNow;
         var conversationId = request.ConversationId ?? Guid.NewGuid();
         var correlationId = Guid.NewGuid().ToString("D");
@@ -157,20 +161,10 @@ public sealed class AcceptAgentRunCommandHandler(
                 await unitOfWork.AcquireTransactionLockAsync(0x424C4F474147454E, ct);
 
                 // 4a) Tekrarlı kabul: aynı anahtar → payload özeti karşılaştırılır.
-                var existing = await dbContext.AgentRuns
-                    .AsNoTracking()
-                    .FirstOrDefaultAsync(r => r.OwnerKey == ownerKey && r.IdempotencyKey == request.IdempotencyKey, ct);
+                var existing = await FindExistingRunAsync(ownerKey, request.IdempotencyKey, ct);
                 if (existing is not null)
                 {
-                    if (existing.IdempotencyPayloadHash != payloadHash)
-                    {
-                        return Result<AgentRunAcceptedDto>.Failure(Error.Conflict(
-                            "Bu idempotency anahtarı farklı bir istek için kullanılmış."));
-                    }
-
-                    logger.LogInformation(
-                        "[AgentAccept] idempotent replay: run {RunId} key {Key}", existing.Id, request.IdempotencyKey);
-                    return Result<AgentRunAcceptedDto>.Success(ReplayDto(existing));
+                    return ResolveReplay(existing, request, payloadHash);
                 }
 
                 // 4b) Konuşma sahipliği: mevcut konuşma başka sahibe aitse kabul edilmez.
@@ -355,21 +349,34 @@ public sealed class AcceptAgentRunCommandHandler(
         catch (DbUpdateException exception)
         {
             // Benzersizlik yarışları: (OwnerKey, IdempotencyKey) veya (ConversationId, TurnSequence).
-            var existing = await dbContext.AgentRuns
-                .AsNoTracking()
-                .FirstOrDefaultAsync(r => r.OwnerKey == ownerKey && r.IdempotencyKey == request.IdempotencyKey, cancellationToken);
+            var existing = await FindExistingRunAsync(ownerKey, request.IdempotencyKey, cancellationToken);
             if (existing is not null)
             {
-                return existing.IdempotencyPayloadHash == payloadHash
-                    ? Result<AgentRunAcceptedDto>.Success(ReplayDto(existing))
-                    : Result<AgentRunAcceptedDto>.Failure(Error.Conflict(
-                        "Bu idempotency anahtarı farklı bir istek için kullanılmış."));
+                return ResolveReplay(existing, request, payloadHash);
             }
 
             logger.LogWarning(exception, "[AgentAccept] eşzamanlı kabul çakışması (conversation {ConversationId})", conversationId);
             return Result<AgentRunAcceptedDto>.Failure(Error.Conflict(
                 "Aynı konuşmada eşzamanlı istek çakışması; isteği tekrarlayın."));
         }
+    }
+
+    private Task<AgentRun?> FindExistingRunAsync(string ownerKey, string idempotencyKey, CancellationToken cancellationToken) =>
+        dbContext.AgentRuns.AsNoTracking().FirstOrDefaultAsync(
+            run => run.OwnerKey == ownerKey && run.IdempotencyKey == idempotencyKey, cancellationToken);
+
+    private Result<AgentRunAcceptedDto> ResolveReplay(AgentRun existing, AcceptAgentRunCommandRequest request, string payloadHash)
+    {
+        // Existing hashes predate conversation binding. A supplied ID must match the stored receipt.
+        if (existing.IdempotencyPayloadHash != payloadHash
+            || (request.ConversationId is { } conversationId && conversationId != existing.ConversationId))
+        {
+            return Result<AgentRunAcceptedDto>.Failure(Error.Conflict(
+                "Bu idempotency anahtarı farklı bir istek için kullanılmış."));
+        }
+
+        logger.LogInformation("[AgentAccept] idempotent replay: run {RunId}", existing.Id);
+        return Result<AgentRunAcceptedDto>.Success(ReplayDto(existing));
     }
 
     /// <summary>who_am_i ile uyumsuz istemci alanları (doğrulayıcıyla aynı kurallar; handler doğrudan

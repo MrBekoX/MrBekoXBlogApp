@@ -6,8 +6,9 @@
  * - Bildirim TETİKLEYİCİDİR: "RunUpdated" yalnız replay (ingest) başlatır; başka
  *   run'ın ya da imleçten geride kalan (duplicate/geç) bildirim yok sayılır.
  * - start → SubscribeToRun → 'live' + aradaki olaylar için bir replay.
- * - Kanal hiç kurulamazsa ya da yeniden bağlanma denemeleri tükenirse (onclose)
+ * - Bağlantı ya da grup üyeliği gecikirse, hata verirse veya kapanırsa
  *   POLL ms aralıklı replay yoklaması ('polling').
+ * - Canlı kanalda daha seyrek replay ve durum kontrolü, kaçan bildirimleri yakalar.
  * - Yeniden bağlanınca grup üyeliği yenilenir, replay + durum tazelenir.
  * - dispose: yoklama durur, bağlantı kapanır, kanal 'connecting'e döner.
  */
@@ -60,42 +61,40 @@ export function openRunChannel(options: OpenRunChannelOptions): () => void {
   let polling = false;
   let pollingEpoch = 0;
   let pollTimer: unknown = null;
+  let connectionWaitTimer: unknown = null;
   let subscriptionTimer: unknown = null;
   let subscriptionEpoch = 0;
-  let liveStatusTimer: unknown = null;
-  let liveStatusEpoch = 0;
-
-  const stopLiveStatusRefresh = () => {
-    liveStatusEpoch += 1;
-    if (liveStatusTimer !== null) timers.clearTimeout(liveStatusTimer);
-    liveStatusTimer = null;
-  };
-
-  const startLiveStatusRefresh = () => {
-    stopLiveStatusRefresh();
-    const epoch = liveStatusEpoch;
-    const interval = Math.max(pollMs * 4, 10000);
-    const schedule = () => {
-      liveStatusTimer = timers.setTimeout(() => {
-        liveStatusTimer = null;
-        if (disposed || liveStatusEpoch !== epoch) return;
-        // Backend deadline closure and lost notifications may have no replay
-        // event. Reconcile status slowly even while group membership is healthy.
-        void Promise.resolve().then(() => {
-          if (!disposed && liveStatusEpoch === epoch) return options.refresh();
-        }).catch(() => undefined)
-          .finally(() => {
-            if (!disposed && liveStatusEpoch === epoch) schedule();
-          });
-      }, interval);
-    };
-    schedule();
-  };
+  let liveTimer: unknown = null;
+  let liveEpoch = 0;
 
   const reconcile = () => Promise.allSettled([
     Promise.resolve().then(() => options.ingest()),
     Promise.resolve().then(() => options.refresh()),
   ]);
+
+  const stopLiveReconciliation = () => {
+    liveEpoch += 1;
+    if (liveTimer !== null) timers.clearTimeout(liveTimer);
+    liveTimer = null;
+  };
+
+  const startLiveReconciliation = () => {
+    stopLiveReconciliation();
+    const epoch = liveEpoch;
+    const interval = Math.max(pollMs * 4, 10000);
+    const schedule = () => {
+      liveTimer = timers.setTimeout(() => {
+        liveTimer = null;
+        if (disposed || liveEpoch !== epoch) return;
+        // Recover both committed events whose notification was lost and
+        // backend-only status changes while group membership appears healthy.
+        void reconcile().finally(() => {
+          if (!disposed && liveEpoch === epoch) schedule();
+        });
+      }, interval);
+    };
+    schedule();
+  };
 
   const stopPollingFallback = () => {
     polling = false;
@@ -106,9 +105,15 @@ export function openRunChannel(options: OpenRunChannelOptions): () => void {
     }
   };
 
+  const stopConnectionWait = () => {
+    if (connectionWaitTimer !== null) timers.clearTimeout(connectionWaitTimer);
+    connectionWaitTimer = null;
+  };
+
   const startPollingFallback = () => {
+    stopConnectionWait();
     if (disposed || polling) return;
-    stopLiveStatusRefresh();
+    stopLiveReconciliation();
     polling = true;
     const epoch = ++pollingEpoch;
     options.setChannel('polling');
@@ -126,27 +131,34 @@ export function openRunChannel(options: OpenRunChannelOptions): () => void {
     poll();
   };
 
+  const watchPendingConnection = () => {
+    if (!polling) connectionWaitTimer = timers.setTimeout(startPollingFallback, pollMs);
+  };
+
   const invalidateSubscription = () => {
     subscriptionEpoch += 1;
+    stopConnectionWait();
     if (subscriptionTimer !== null) timers.clearTimeout(subscriptionTimer);
     subscriptionTimer = null;
   };
 
   const subscribe = () => {
     invalidateSubscription();
-    stopLiveStatusRefresh();
+    stopLiveReconciliation();
     const epoch = subscriptionEpoch;
     let attempts = 0;
     const isCurrent = () => !disposed && subscriptionEpoch === epoch;
-    options.setChannel('connecting');
+    if (!polling) options.setChannel('connecting');
     const attempt = async () => {
       if (!isCurrent()) return;
+      watchPendingConnection();
       try {
         await connection.invoke('SubscribeToRun', runId);
         if (!isCurrent()) return;
+        stopConnectionWait();
         stopPollingFallback();
         options.setChannel('live');
-        startLiveStatusRefresh();
+        startLiveReconciliation();
         await reconcile();
       } catch {
         if (!isCurrent()) return;
@@ -191,6 +203,7 @@ export function openRunChannel(options: OpenRunChannelOptions): () => void {
     startPollingFallback();
   });
 
+  watchPendingConnection();
   connection
     .start()
     .then(() => {
@@ -205,7 +218,7 @@ export function openRunChannel(options: OpenRunChannelOptions): () => void {
     disposed = true;
     invalidateSubscription();
     stopPollingFallback();
-    stopLiveStatusRefresh();
+    stopLiveReconciliation();
     connection.stop().catch(() => undefined);
     options.setChannel('connecting');
   };

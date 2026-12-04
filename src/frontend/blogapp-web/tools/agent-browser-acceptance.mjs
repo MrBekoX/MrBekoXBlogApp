@@ -49,10 +49,17 @@ let current;
 let browser;
 let cdp;
 const results = [];
+const cases = ['normal', 'lost_terminal_get', 'reconnect', 'restore_research', 'provisional_recovery',
+  'provisional_clock_skew', 'provisional_expiry', 'provisional_final_offline', 'lost_waiting_input_notice',
+  'scope_switch', 'owner_change'];
+const terminalRestoreCases = ['scope_switch', 'owner_change'];
+const articleAutoKey = 'agent-run:v2:article:fixture-article:auto';
+const articleWhoKey = 'agent-run:v2:article:fixture-article:who_am_i';
 const clients = new Set();
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
-function context(name) { return { name, runId: RUN, phase: name === 'restore_research' ? 'Failed' : 'Accepted', seq: 1,
-  posts: [], gets: 0, failGets: 0, events: [], subscribed: 0, reconnectRejected: false,
+function context(name) { return { name, runId: RUN,
+  phase: terminalRestoreCases.includes(name) ? 'Completed' : name === 'restore_research' ? 'Failed' : 'Accepted', seq: 1,
+  posts: [], gets: 0, failGets: 0, events: [], eventReads: 0, resumes: [], subscribed: 0, reconnectRejected: false,
   collected: 0, timers: [], sockets: new Set(), until: null, readyTerminal: false }; }
 function later(ctx, ms, action) { ctx.timers.push(setTimeout(action, ms)); }
 function accepted(ctx) { return { runId: ctx.runId, conversationId: 'browser-conversation', turnSequence: 1,
@@ -77,7 +84,9 @@ const server = http.createServer(async (req, res) => {
   const ctx = current;
   if (url.pathname === '/harness.js') { res.writeHead(200, { 'Content-Type': 'text/javascript' }); res.end(await readFile(path.join(out, 'harness.js'))); return; }
   if (url.pathname === '/') {
-    const seed = ctx.name === 'restore_research' ? `localStorage.setItem('acceptance-${ctx.name}','${RUN}');` : '';
+    const storageKeys = ctx.name === 'scope_switch' ? [articleAutoKey, articleWhoKey]
+      : ['restore_research', 'owner_change'].includes(ctx.name) ? [`acceptance-${ctx.name}`] : [];
+    const seed = storageKeys.map(key => `localStorage.setItem('${key}','${RUN}');`).join('');
     res.writeHead(200, { 'Content-Type': 'text/html', 'Content-Security-Policy':
       `default-src 'self'; script-src 'self' 'nonce-${nonce}'; img-src 'self' http: https: data:; connect-src 'self' ws:; style-src 'unsafe-inline'` });
     res.end(`<html><body><div id="root"></div><script nonce="${nonce}">${seed}</script><script nonce="${nonce}" type="module" src="/harness.js"></script></body></html>`); return;
@@ -94,13 +103,24 @@ const server = http.createServer(async (req, res) => {
     if (ctx.name.startsWith('provisional')) { ctx.phase = 'Failed'; ctx.seq = 2;
       ctx.until = Date.now() + (['provisional_expiry', 'provisional_final_offline'].includes(ctx.name) ? 1000 : 10000); }
     json(res, 202, { success: true, data: accepted(ctx) });
-    if (!ctx.name.startsWith('provisional')) later(ctx, ctx.name === 'reconnect' ? 5000 : 500, () => complete(ctx));
+    if (!ctx.name.startsWith('provisional') && ctx.name !== 'lost_waiting_input_notice') {
+      later(ctx, ctx.name === 'reconnect' ? 5000 : 500, () => complete(ctx));
+    }
+    return;
+  }
+  if (req.method === 'POST' && url.pathname === `/api/v1/agent/runs/${ctx.runId}/resume`) {
+    let body = ''; for await (const chunk of req) body += chunk;
+    ctx.resumes.push(JSON.parse(body));
+    json(res, 202, { success: true, data: { runId: ctx.runId } });
+    complete(ctx);
     return;
   }
   if (url.pathname === `/api/v1/agent/runs/${ctx.runId}/events`) { const after = Number(url.searchParams.get('after') ?? 0);
+    ctx.eventReads += 1;
     json(res, 200, { success: true, data: { runId: ctx.runId, runStatus: ctx.phase, lastEventSequence: ctx.seq,
       events: ctx.events.filter(event => event.eventSequence > after), hasMore: false } }); return; }
   if (url.pathname === `/api/v1/agent/runs/${ctx.runId}`) { ctx.gets += 1;
+    if (ctx.ownerDenied) { json(res, 403, { success: false, message: 'Fixture run ownership changed' }); return; }
     if (ctx.name === 'provisional_final_offline' && Date.now() >= ctx.until && !ctx.allowFinalRead) {
       json(res, 503, { success: false, message: 'Injected final verification outage' }); return;
     }
@@ -155,8 +175,7 @@ try {
   const browserVersion = browser.version;
   const devToolsFetch = (pathname, options = {}) => fetch(`${debuggingOrigin}${pathname}`,
     { ...options, signal: AbortSignal.timeout(5000), redirect: 'error' });
-  for (const name of ['normal', 'lost_terminal_get', 'reconnect', 'restore_research', 'provisional_recovery',
-    'provisional_clock_skew', 'provisional_expiry', 'provisional_final_offline']) {
+  for (const name of cases) {
     console.log(`Browser acceptance: ${name}`);
     current = context(name);
     const ctx = current;
@@ -175,14 +194,64 @@ try {
         ? { requestId: event.requestId } : { requestId: event.requestId, errorReason: 'BlockedByClient' })
         .catch(error => { if (!transport.closed) console.error(`CDP request interception failed: ${error.message}`); });
     });
-    await cdp.send('Page.navigate', { url: `${origin}/?case=${name}` });
+    await cdp.send('Page.navigate', { url: `${origin}/?case=${name}` }, 15000);
+    const closeCase = async () => {
+      for (const timer of ctx.timers) clearTimeout(timer);
+      await devToolsFetch(`/json/close/${target.id}`); cdp.close(); cdp = null;
+      for (const socket of ctx.sockets) socket.terminate();
+    };
+    if (terminalRestoreCases.includes(name)) {
+      const answerVisible = 'document.body.textContent.includes("Verified queue guidance.")';
+      await until(() => cdp.evaluate(answerVisible), `${name}: authorized terminal restoration`);
+      if (name === 'scope_switch') {
+        const switchTopic = (topic) => cdp.evaluate(`(() => {
+          const select = document.querySelector('[data-testid="agent-panel"] select');
+          select.value = '${topic}';
+          select.dispatchEvent(new Event('change', { bubbles: true }));
+        })()`);
+        await switchTopic('who_am_i');
+        await until(() => cdp.evaluate(`!localStorage.getItem('${articleWhoKey}') && !(${answerVisible})`),
+          'wrong-topic restore hidden and discarded');
+        await switchTopic('auto');
+        await until(() => cdp.evaluate(answerVisible), 'return to the original article topic');
+        assert.equal(await cdp.evaluate(`localStorage.getItem('${articleAutoKey}')`), RUN);
+      } else {
+        ctx.ownerDenied = true;
+        await cdp.evaluate('window.agentAcceptanceLogout()');
+        await until(() => cdp.evaluate(`!(${answerVisible}) && !localStorage.getItem('acceptance-owner_change')`),
+          'logout in another tab clears the now-forbidden terminal answer', 4000);
+        assert(ctx.gets >= 2, 'the new session must verify ownership server-side');
+      }
+      assert.equal(ctx.posts.length, 0);
+      assert.equal(ctx.collected, 0);
+      results.push({ case: name, passed: true, requests: ctx.gets, automaticImages: ctx.collected });
+      await closeCase();
+      continue;
+    }
     await until(() => cdp.evaluate('Boolean(window.agentAcceptance)'), `${name}: real React mount`);
     if (name === 'restore_research') {
       await until(() => cdp.evaluate('window.agentAcceptance.phase === "failed"'), 'restored research');
       await cdp.evaluate('window.agentAcceptance.retry()');
       assert.equal(ctx.posts[0]?.path, '/api/v1/agent/research');
       assert.equal(ctx.posts.length, 1);
+    } else if (name === 'normal') {
+      assert.deepEqual(await cdp.evaluate('Promise.all([window.agentAcceptance.submit(), window.agentAcceptance.submit()])'),
+        [true, false], 'two same-tick sends produce one accepted request');
+      assert.equal(ctx.posts.length, 1);
     } else await cdp.evaluate('window.agentAcceptance.submit()');
+    if (name === 'lost_waiting_input_notice') {
+      await until(async () => ctx.eventReads >= 2 && await cdp.evaluate('window.agentAcceptance.channel === "live"'),
+        'initial SignalR membership and replay');
+      const inputVersion = ++ctx.seq;
+      ctx.events.push({ eventSequence: inputVersion, messageId: randomUUID(), messageType: 'agent.run.needs_input',
+        occurredAt: new Date().toISOString() });
+      // The projection has the event, but this live connection missed RunUpdated.
+      await until(() => cdp.evaluate('window.agentAcceptance.waitingInput'), 'replay after a missed needs_input notification', 22000);
+      assert.equal(await cdp.evaluate('window.agentAcceptance.channel'), 'live');
+      await cdp.evaluate('document.querySelector("#resume").click()');
+      await until(() => ctx.resumes.length === 1, 'resume with the recovered input version');
+      assert.equal(ctx.resumes[0].expectedInputVersion, inputVersion);
+    }
     if (name.startsWith('provisional')) {
       await until(() => cdp.evaluate('window.agentAcceptance.provisional'), `${name}: provisional state`);
       assert.equal(await cdp.evaluate('window.agentAcceptance.active'), true);
@@ -213,9 +282,7 @@ try {
     }
     results.push({ case: name, passed: true, phase: finalPhase, requests: ctx.gets,
       subscriptions: ctx.subscribed, automaticImages: ctx.collected });
-    for (const timer of ctx.timers) clearTimeout(timer);
-    await devToolsFetch(`/json/close/${target.id}`); cdp.close(); cdp = null;
-    for (const socket of ctx.sockets) socket.terminate();
+    await closeCase();
   }
   const report = { browser: browserVersion.Browser, startup: browser.attempts,
     evidence: 'Real browser, React effects, Axios and SignalR client; loopback fixture backend.',
@@ -226,10 +293,15 @@ try {
   cdp?.close();
   for (const socket of clients) socket.terminate();
   for (const timer of current?.timers ?? []) clearTimeout(timer);
-  await new Promise(resolve => server.close(resolve)); wss.close();
+  await new Promise(resolve => {
+    server.close(resolve);
+    // A timed-out navigation can still have an intercepted HTTP connection.
+    server.closeAllConnections();
+  });
+  wss.close();
   if (browser) {
     const final = await browser.stop();
     await writeFile(path.join(temp, 'chrome-final.json'), JSON.stringify(final, null, 2));
-    if (results.length !== 8) console.error(`Chrome process at acceptance failure: ${JSON.stringify(final)}`);
+    if (results.length !== cases.length) console.error(`Chrome process at acceptance failure: ${JSON.stringify(final)}`);
   }
 }

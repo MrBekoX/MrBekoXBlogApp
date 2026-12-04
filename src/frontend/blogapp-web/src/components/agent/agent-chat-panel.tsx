@@ -56,6 +56,7 @@ import {
 } from '@/lib/agent/session-model';
 import type { StorageLike } from '@/lib/agent/storage';
 import { useAgentSession, type AgentSubmitRequest, type AgentTurn } from '@/hooks/use-agent-session';
+import { useAuthStore } from '@/stores/auth-store';
 import type {
   AgentConversationTopic,
   AgentModePreference,
@@ -80,7 +81,14 @@ export interface AgentChatPanelProps {
   onRunActiveChange?: (active: boolean) => void;
 }
 
-export function AgentChatPanel({
+export function AgentChatPanel(props: AgentChatPanelProps) {
+  const userId = useAuthStore((state) => state.user?.id);
+  // Browser storage is shared across sign-ins. Re-check the stored run using
+  // the current credentials and discard the previous user's rendered turns.
+  return <AgentChatSession key={userId ? `account:${userId}` : 'guest'} {...props} />;
+}
+
+function AgentChatSession({
   lang,
   topic,
   storageKey,

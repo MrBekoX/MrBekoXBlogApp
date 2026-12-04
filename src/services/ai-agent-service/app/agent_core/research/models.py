@@ -190,7 +190,7 @@ class ResearchFlowConfig(BusinessModel):
 
     #: Çıkarılacak en fazla makale iddiası.
     max_claims: PositiveInt = 6
-    #: Tek arama sorgusundan okunacak en fazla kaynak adayı.
+    #: Tek aramada toplanacak en fazla okunabilir tam kaynak sayfası.
     max_candidates_per_query: PositiveInt = 3
     #: İddia-soru ilgisi ve destek sınıflaması için en az ortak anlamlı terim.
     min_claim_overlap: int = Field(default=2, ge=1)

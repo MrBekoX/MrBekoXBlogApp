@@ -13,7 +13,6 @@ from __future__ import annotations
 import re
 
 from ..content.anchors import fold_text
-from ..errors import AgentErrorCode, PortError
 from ..models import ArticleSnapshot
 from ..qa.text import is_generic_question, salient_tokens
 from .models import ClaimRecord, ResearchFlowConfig
@@ -26,6 +25,11 @@ _SENTENCE_RE = re.compile(r"\s*([^.!?\n]+[.!?]*)")
 #: Kod blokları ve markdown başlıkları iddia değildir.
 _FENCE_RE = re.compile(r"```.*?```", re.DOTALL)
 _HEADING_RE = re.compile(r"(?m)^[ \t]*#{1,6}[^\n]*$")
+_LINK_DESTINATION_RE = re.compile(r"(?<=\]\()[^\s)]+(?=\))")
+_QUESTION_FRAMING = frozenset({
+    "acikla", "anlat", "article", "explain", "makaledeki", "makalede", "post",
+    "yapilir", "yapar", "yariyor", "yazidaki", "yazida",
+})
 
 _MIN_CLAIM_CHARS = 24
 
@@ -44,17 +48,19 @@ def iter_sentences(text: str) -> list[tuple[int, int, str]]:
         return any(start < b and end > a for a, b in excluded)
 
     sentences: list[tuple[int, int, str]] = []
-    for match in _SENTENCE_RE.finditer(text):
+    # A dot inside a Markdown link is not a sentence boundary. Keep offsets.
+    masked = _LINK_DESTINATION_RE.sub(lambda match: " " * len(match[0]), text)
+    for match in _SENTENCE_RE.finditer(masked):
         raw = match.group(1)
         stripped = raw.strip()
-        if len(stripped) < _MIN_CLAIM_CHARS:
+        if len(" ".join(stripped.split())) < _MIN_CLAIM_CHARS:
             continue
         lead = len(raw) - len(raw.lstrip())
         char_start = match.start(1) + lead
         char_end = char_start + len(stripped)
         if excluded_overlap(char_start, char_end):
             continue
-        sentences.append((char_start, char_end, stripped))
+        sentences.append((char_start, char_end, text[char_start:char_end]))
     return sentences
 
 
@@ -66,30 +72,36 @@ def extract_claims(
 ) -> list[ClaimRecord]:
     """Makaleden soruyla ilgili iddiaları çıkarır; sayaç ve aralık sınırlıdır.
 
-    Soru genel sınıftaysa veya hiç cümle soru terimi taşımıyorsa belgenin
-    ilk cümleleri iddia olur (sıfır iddia planı boşa düşürür; plan adımı
-    ``validation_error`` üretir).
+    Genel sorular makalenin tamamından örneklenir. Makalenin başlığındaki
+    ortak terimler dışında bir konu sorulursa, iddia bu konuya da değinmelidir.
     """
     flow_config = config or ResearchFlowConfig()
     question_tokens = set(salient_tokens(fold_text(question), min_length=3))
+    title_tokens = set(salient_tokens(fold_text(snapshot.title), min_length=3))
+    focus_tokens = set(salient_tokens(fold_text(question.partition("?")[0]), min_length=3))
+    focus_tokens -= title_tokens | _QUESTION_FRAMING
     generic = is_generic_question(question)
+    focused = (not generic and len(question_tokens & title_tokens) >= flow_config.min_claim_overlap
+               and len(focus_tokens) >= flow_config.min_claim_overlap)
 
-    scored: list[tuple[int, int, int, str]] = []
+    scored: list[tuple[int, int, int, int, str]] = []
     for char_start, char_end, text in iter_sentences(snapshot.content):
-        tokens = set(salient_tokens(fold_text(text), min_length=3))
-        overlap = len(question_tokens & tokens)
-        scored.append((overlap, char_start, char_end, text))
+        tokens = set(salient_tokens(fold_text(_LINK_DESTINATION_RE.sub("", text)), min_length=3))
+        scored.append((len(question_tokens & tokens), len(focus_tokens & tokens), char_start, char_end, text))
 
     if not generic:
         relevant = [item for item in scored if item[0] >= flow_config.min_claim_overlap]
     else:
         relevant = []
-    chosen = relevant or scored
+    if focused:
+        chosen = [item for item in relevant if item[1] > 0]
+    else:
+        chosen = relevant or scored
     # Belge sırası korunur; en uzun cümleler önce eleme (kısa parçalar iddia taşımaz).
-    chosen = [item for item in chosen if len(item[3]) >= _MIN_CLAIM_CHARS][: flow_config.max_claims]
+    chosen = chosen[:flow_config.max_claims]
 
     claims: list[ClaimRecord] = []
-    for index, (_, char_start, char_end, text) in enumerate(chosen):
+    for index, (_, _, char_start, char_end, text) in enumerate(chosen):
         claims.append(
             ClaimRecord(
                 claim_id=f"claim:{snapshot.article_id}:{snapshot.article_revision}:{index}",
@@ -115,12 +127,6 @@ def build_sub_questions(
     Plan A7: "ResearchPlan ve sınırlı alt sorular üret" — üst sınır politika
     ``max_sub_questions`` (varsayılan 4); ilk soru kullanıcının sorusudur.
     """
-    if not claims:
-        raise PortError(
-            AgentErrorCode.VALIDATION_ERROR,
-            "araştırma kapsamı boş: makalede soruyla ilgili iddia çıkarılamadı",
-            port="research.plan",
-        )
     questions = [question.strip()]
     is_tr = language.casefold().startswith("tr")
     for claim in claims[: max(max_sub_questions - 1, 0)]:

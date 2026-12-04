@@ -218,6 +218,8 @@ def assemble_report(
     completeness_note: str,
     language: str,
     generated_at: datetime,
+    question_focused: bool = False,
+    article_context_used: bool = False,
 ) -> tuple[ResearchReport, str]:
     """Yapılandırılmış raporu ve tam metnini üretir; bölüm kümesi plan A7'dendir."""
     is_tr = language.casefold().startswith("tr")
@@ -226,18 +228,19 @@ def assemble_report(
         return tr if is_tr else en
 
     claim_count = len(claims)
+    article_scope = tr_or(
+        f"- Makale: {snapshot_title or '?'} (revizyon {article_revision})",
+        f"- Article: {snapshot_title or '?'} (revision {article_revision})",
+    )
+    if not question_focused:
+        article_scope += tr_or(f"; {claim_count} iddia çıkarıldı", f"; {claim_count} claims extracted")
     scope_lines = [
         tr_or(f"- Soru: {question}", f"- Question: {question}"),
         tr_or(
             f"- Alt sorular: {len(sub_questions)} (sınır: politika)",
             f"- Sub-questions: {len(sub_questions)} (bounded by policy)",
         ),
-        tr_or(
-            f"- Makale: {snapshot_title or '?'} (revizyon {article_revision}); "
-            f"{claim_count} iddia çıkarıldı",
-            f"- Article: {snapshot_title or '?'} (revision {article_revision}); "
-            f"{claim_count} claims extracted",
-        ),
+        article_scope,
     ]
     article_relation = tr_or(
         f"Rapor, {snapshot_title or 'makale'} makalesinin {claim_count} iddiasını dış "
@@ -248,6 +251,14 @@ def assemble_report(
         "Soruyla eşleşen makale iddiası seçilemedi. Soru dış kaynaklar üzerinden araştırıldı.",
         "The research selected no matching article claims. The question was researched using external sources.",
     )
+    if question_focused:
+        article_relation = tr_or(
+            "Makalenin yaklaşımı, seçili makale bölümlerinden ve ayrı doğrulanmış dış kaynak kanıtından karşılaştırıldı.",
+            "The article's approach was compared using selected article passages and independently verified external evidence.",
+        ) if article_context_used else tr_or(
+            "Rapor, araştırma sorusunu doğrudan dış kaynaklar üzerinden ele alır.",
+            "The report addresses the research question directly using external sources.",
+        )
     comparison_lines = [
         f"- {note.claim_id}: {note.relation} — {note.detail}" for note in comparison
     ]

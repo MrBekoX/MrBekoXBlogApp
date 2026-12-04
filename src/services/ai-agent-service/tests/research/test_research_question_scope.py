@@ -9,7 +9,7 @@ import pytest
 from agent_core.grounding import split_answer
 from agent_core.models import ArticleSnapshot, BudgetProfile, ExecutionContext, RunStatus, compute_content_hash
 from agent_core.ports import ModelResponse, ModelUsage, WebSearchResult
-from agent_core.research.planning import build_sub_questions, extract_claims
+from agent_core.research.planning import build_sub_questions, extract_claims, is_article_comparison_question, is_article_review_question
 from agent_core.research.runner import run_deep_research
 from agent_core.web.fetch import HttpFetcher
 from agent_core.web.models import FetchedContent
@@ -28,6 +28,8 @@ MODS_BODY = (
 PLAN_MODE_STATEMENT = (
     "Claude Code Plan Mode, dosyalarda değişiklik yapmadan önce projeyi inceler ve bir uygulama planı hazırlar."
 )
+PLAN_MODE_SIDE_CLAIM = "Claude Code Plan Mode, gözden geçirme notlarının bir oturumda saklanmasına yardımcı olur."
+SIDE_CLAIM_EVIDENCE = "In Plan Mode, the assistant stores review notes for the duration of a session."
 DOCS_URL = "https://code.claude.com/docs/en/common-workflows"
 DOCS_EXCERPT = "In Plan Mode, the assistant explores the codebase and prepares an implementation plan without editing files."
 DOCS_OVERVIEW = "Claude Code offers an interactive terminal interface for software development workflows."
@@ -38,6 +40,11 @@ DOCS_BACKGROUND = (
 )
 ANSWER = "Claude Code Plan Mode, dosyaları değiştirmeden kod tabanını inceler ve bir uygulama planı hazırlar."
 EXTRA = "Bu çalışma akışları için ek bir özet de sağlanır."
+ONION_QUESTION = (
+    "Bu yazıdaki .NET Onion Architecture yaklaşımında Domain, Application ve Infrastructure arasındaki bağımlılık "
+    "yönünü açıkla. EF Core kullanan bir repository’nin arayüzü ve uygulaması hangi katmanlarda yer alır ve çalışma "
+    "zamanında nasıl bağlanır? Microsoft’un mimari rehberiyle karşılaştır."
+)
 
 
 def snapshot(body: str) -> ArticleSnapshot:
@@ -73,6 +80,51 @@ def test_whole_article_summary_keeps_article_claims():
     assert any(claim.text == MODS_STATEMENT for claim in claims)
     sub_questions = build_sub_questions(question, claims, max_sub_questions=4, language="tr")
     assert sub_questions[0] == question and len(sub_questions) > 1
+
+
+def test_claim_relevance_preserves_dotted_identifiers_without_matching_link_destinations():
+    question = "Claude Code’da CLAUDE.md ve hooks hangi ayrı görevleri üstlenir?"
+    identifier_sentence = "The `CLAUDE.md` file provides project-specific instructions for every session."
+    other_sentence = "Claude Code installation is described in the [setup notes](https://docs.example.org/hooks/CLAUDE.md)."
+    body = f"{other_sentence}\n\n{identifier_sentence}"
+    article = snapshot(body).model_copy(update={"title": "Claude Code context components"})
+
+    claims = extract_claims(article, question)
+
+    assert [claim.text for claim in claims] == [identifier_sentence]
+    assert body[claims[0].char_start:claims[0].char_end] == identifier_sentence
+
+
+@pytest.mark.parametrize("destination", [
+    "https://docs.example.org/native/path-reference",
+    '/private-looking-example/path?fixture=only-title "Example documentation"',
+    "<example/angle-path> 'Example title'",
+])
+def test_claim_search_keeps_the_visible_link_label_without_the_article_link_destination(destination):
+    statement = f"Queue configuration uses the [project settings]({destination})."
+    article = snapshot(statement).model_copy(update={"title": "Queue configuration"})
+    question = "How does queue configuration use project settings?"
+
+    [claim] = extract_claims(article, question)
+    _, refinement = build_sub_questions(question, [claim], max_sub_questions=2, language="en")
+
+    assert claim.text == statement
+    assert "project settings" in refinement
+    assert destination not in refinement
+
+
+@pytest.mark.parametrize("question", ["Bu makaleyi resmî kaynaklarla doğrula", "Fact-check this article against official sources"])
+def test_explicit_whole_article_verification_keeps_article_claims(question):
+    assert is_article_review_question(question)
+    assert any(claim.text == MODS_STATEMENT for claim in extract_claims(snapshot(MODS_BODY), question))
+
+
+def test_compare_an_article_approach_requires_article_evidence_but_two_web_concepts_do_not():
+    assert is_article_comparison_question(ONION_QUESTION)
+    assert not is_article_review_question(ONION_QUESTION)
+    assert not is_article_comparison_question(
+        "Bu yazıdaki Claude Code Plan Mode ile Accept Edits modlarını dosya düzenleme izinleri açısından karşılaştır. "
+        "Her modda Claude kaynak dosyalarını düzenleyebilir mi? Resmî Claude Code izin belgelerine dayan.")
 
 
 @pytest.mark.parametrize(("question", "supports_question", "answers_all_parts", "earlier_boilerplate", "discarded_extra"), [
@@ -171,3 +223,120 @@ def test_unrelated_article_research_uses_only_web_evidence_that_answers_the_ques
     else:
         assert result.outcome.citations == []
         assert ANSWER not in result.outcome.report
+
+
+@pytest.mark.parametrize("supports_primary", [True, False], ids=["direct-question-proof", "only-article-side-claim"])
+def test_question_evidence_is_checked_independently_of_coexisting_article_claims(monkeypatch, supports_primary):
+    article = snapshot(f"{MODS_BODY}\n\n{PLAN_MODE_SIDE_CLAIM}")
+    context = ExecutionContext(run_id="mixed-evidence", conversation_id="research", question=QUESTION, language="tr",
+        article_id=article.article_id, article_revision=article.article_revision, article_content_hash=article.content_hash,
+        article_snapshot=article, budget_profile=BudgetProfile(name="test", max_web_search_calls=2, max_tool_calls=12,
+            max_model_calls=8, max_total_tokens=16000, max_duration_seconds=30))
+    page_text = DOCS_EXCERPT if supports_primary else SIDE_CLAIM_EVIDENCE
+    asked_for_direct_proof = []
+
+    class Search:
+        async def search(self, query, *, max_results, cancel):
+            return [WebSearchResult(url=DOCS_URL, title="Claude Code documentation", retrieved_at=article.fetched_at)]
+
+    async def fetch(self, url, *, cancel, deadline):
+        assert url == DOCS_URL
+        return FetchedContent(requested_url=url, final_url=url, status_code=200, content_type="text/plain",
+            body=page_text.encode(), fetched_at=article.fetched_at)
+
+    def response(text):
+        return ModelResponse(text=text, usage=ModelUsage(prompt_tokens=100, completion_tokens=35),
+            finished_at=article.fetched_at)
+
+    class Model:
+        async def stream_complete(self, request, *, cancel, on_delta):
+            assert page_text in request.prompt
+            assert PLAN_MODE_SIDE_CLAIM not in request.prompt
+            return response(ANSWER if supports_primary else "Okunan kaynak araştırma sorusunu yanıtlamıyor.")
+
+        async def complete(self, request, *, cancel):
+            payload = json.loads(request.prompt)
+            assert request.metadata["flow"] == "evidence_verification"
+            assert "answers_all_parts" in request.system
+            asked_for_direct_proof.append(payload["question"])
+            [source] = [source for source in payload["sources"] if page_text in source["text"]]
+            return response(json.dumps({"answers_all_parts": supports_primary, "segments": [{"id": item["id"],
+                "supported": supports_primary, "answers_question": supports_primary,
+                "evidence": [{"source": source["id"], "quote": DOCS_EXCERPT}] if supports_primary else []}
+                for item in payload["segments"]]}))
+
+    monkeypatch.setattr(HttpFetcher, "fetch", fetch)
+    result = asyncio.run(run_deep_research(context, None, model=Model(),
+        web_tools=lambda guard: build_web_tools(guard, WebToolSettings(), search_provider=Search())))
+
+    assert [claim.text for claim in result.state["claims"]] == [PLAN_MODE_SIDE_CLAIM]
+    assert asked_for_direct_proof == [QUESTION]
+    if supports_primary:
+        assert result.outcome.status is RunStatus.COMPLETED
+        assert ANSWER in result.outcome.report
+        assert [citation.url for citation in result.outcome.citations] == [DOCS_URL]
+    else:
+        assert result.outcome.status is RunStatus.PARTIAL
+        assert QUESTION in result.outcome.unresolved_questions
+        assert ANSWER not in result.outcome.report
+        assert not result.outcome.citations
+
+
+@pytest.mark.parametrize("bind_article", [True, False], ids=["article-and-web", "web-only-is-partial"])
+def test_focused_article_comparison_checks_original_article_and_independent_web_bindings(monkeypatch, bind_article):
+    article_text = "Onion Architecture yaklaşımında Domain ve Application, Infrastructure ayrıntılarından bağımsızdır."
+    article = snapshot(article_text).model_copy(update={"title": ".NET Onion Architecture uygulama kılavuzu"})
+    web_url = "https://learn.microsoft.com/en-us/dotnet/architecture/modern-web-apps-azure/common-web-application-architectures"
+    web_excerpt = ("Infrastructure implements the repository interfaces declared in the Application layer. "
+                   "Dependency injection connects those implementations at runtime.")
+    article_answer = "Makaleye göre Domain ve Application katmanları Infrastructure ayrıntılarından bağımsızdır."
+    web_answer = "Rehbere göre repository arayüzleri Application katmanında ve uygulamaları Infrastructure katmanındadır."
+    context = ExecutionContext(run_id="article-web-comparison", conversation_id="research", question=ONION_QUESTION,
+        language="tr", article_id=article.article_id, article_revision=article.article_revision,
+        article_content_hash=article.content_hash, article_snapshot=article,
+        budget_profile=BudgetProfile(name="test", max_web_search_calls=2, max_tool_calls=12,
+            max_model_calls=8, max_total_tokens=16000, max_duration_seconds=30))
+
+    class Search:
+        async def search(self, query, *, max_results, cancel):
+            return [WebSearchResult(url=web_url, title="Architecture documentation", retrieved_at=article.fetched_at)]
+
+    async def fetch(self, url, *, cancel, deadline):
+        assert url == web_url
+        return FetchedContent(requested_url=url, final_url=url, status_code=200, content_type="text/plain",
+            body=web_excerpt.encode(), fetched_at=article.fetched_at)
+
+    def response(text):
+        return ModelResponse(text=text, usage=ModelUsage(prompt_tokens=100, completion_tokens=35),
+            finished_at=article.fetched_at)
+
+    class Model:
+        async def stream_complete(self, request, *, cancel, on_delta):
+            assert f"ARTICLE: {article_text}" in request.prompt
+            assert web_excerpt in request.prompt
+            return response(f"{article_answer} {web_answer}" if bind_article else web_answer)
+
+        async def complete(self, request, *, cancel):
+            assert request.metadata["flow"] == "evidence_verification"
+            payload = json.loads(request.prompt)
+            [article_source] = [source for source in payload["sources"] if source["role"] == "article_claim"]
+            [web_source] = [source for source in payload["sources"] if web_url in source["urls"]]
+            assert article_source["text"] == article_text and article_source["urls"] == []
+            verdicts = []
+            for item in payload["segments"]:
+                article_binding = item["text"] == article_answer
+                quote = article_text if article_binding else web_excerpt
+                source = article_source if article_binding else web_source
+                verdicts.append({"id": item["id"], "supported": True, "answers_question": True,
+                    "evidence": [{"source": source["id"], "quote": quote}]})
+            # Even an overconfident verifier cannot mark an article comparison complete without an article binding.
+            return response(json.dumps({"answers_all_parts": True, "segments": verdicts}))
+
+    monkeypatch.setattr(HttpFetcher, "fetch", fetch)
+    result = asyncio.run(run_deep_research(context, None, model=Model(),
+        web_tools=lambda guard: build_web_tools(guard, WebToolSettings(), search_provider=Search())))
+
+    assert result.outcome.status is (RunStatus.COMPLETED if bind_article else RunStatus.PARTIAL)
+    assert (article_answer in result.outcome.report) is bind_article
+    assert web_answer in result.outcome.report
+    assert [citation.url for citation in result.outcome.citations] == [web_url]

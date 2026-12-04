@@ -1,3 +1,4 @@
+using System.Data.Common;
 using BlogApp.Core.Application.Common.Interfaces.Services;
 using BlogApp.Core.Application.Common.Messaging;
 using BlogApp.Core.Application.Common.Options;
@@ -8,6 +9,7 @@ using BlogApp.Infrastructure.Messaging;
 using BlogApp.Infrastructure.Persistence;
 using BlogApp.Infrastructure.Persistence.Repositories;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Xunit;
@@ -35,9 +37,9 @@ public class AgentCancelRunCommandTests : IAsyncLifetime
 
     public Task DisposeAsync() => Task.CompletedTask;
 
-    private CancelAgentRunCommandHandler CreateHandler(Guid? userId)
+    private CancelAgentRunCommandHandler CreateHandler(Guid? userId, AppDbContext? context = null)
     {
-        var context = _fixture.CreateContext();
+        context ??= _fixture.CreateContext();
         return new CancelAgentRunCommandHandler(
             new UnitOfWork(context),
             context,
@@ -49,6 +51,17 @@ public class AgentCancelRunCommandTests : IAsyncLifetime
 
     private static CancelAgentRunCommandRequest ValidRequest(Guid runId, string? reason = "kullanıcı isteği") =>
         new() { RunId = runId, Reason = reason };
+
+    private sealed class BeforeCancelTransaction(Func<CancellationToken, Task> commitTerminal) : DbTransactionInterceptor
+    {
+        public override async ValueTask<InterceptionResult<DbTransaction>> TransactionStartingAsync(
+            DbConnection connection, TransactionStartingEventData eventData,
+            InterceptionResult<DbTransaction> result, CancellationToken cancellationToken = default)
+        {
+            await commitTerminal(cancellationToken);
+            return result;
+        }
+    }
 
     private async Task<AgentRun> SeedRunAsync(Guid? runId = null, string ownerKey = "u:b7-user", AgentRunStatus status = AgentRunStatus.Accepted)
     {
@@ -148,6 +161,30 @@ public class AgentCancelRunCommandTests : IAsyncLifetime
         Assert.Equal("already_terminal", result.Value!.Outcome); // geç cancel terminali geri götürmez
         await using var context = _fixture.CreateContext();
         Assert.False(await context.OutboxMessages.AnyAsync(m => m.RunId == run.Id));
+    }
+
+    [Fact]
+    public async Task Cancel_RunCompletedBeforeOutboxTransaction_ReturnsAlreadyTerminal()
+    {
+        var owner = Guid.NewGuid();
+        var run = await SeedRunAsync(ownerKey: $"u:{owner:D}");
+        var completeBeforeTransaction = new BeforeCancelTransaction(async cancellationToken =>
+        {
+            await using var projection = _fixture.CreateContext();
+            await projection.AgentRuns.Where(row => row.Id == run.Id).ExecuteUpdateAsync(update => update
+                .SetProperty(row => row.Status, AgentRunStatus.Completed)
+                .SetProperty(row => row.TerminalAt, DateTime.UtcNow), cancellationToken);
+        });
+        await using var context = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>()
+            .UseNpgsql(_fixture.TestConnectionString)
+            .AddInterceptors(completeBeforeTransaction)
+            .Options);
+
+        var result = await CreateHandler(owner, context).Handle(ValidRequest(run.Id), CancellationToken.None);
+
+        Assert.True(result.IsSuccess);
+        Assert.Equal("already_terminal", result.Value!.Outcome);
+        Assert.False(await context.OutboxMessages.AnyAsync(row => row.RunId == run.Id));
     }
 
     [Fact]

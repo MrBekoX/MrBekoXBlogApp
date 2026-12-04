@@ -50,6 +50,24 @@ describe('run channel recovery', () => {
     channel.dispose();
   });
 
+  it.each(['start', 'invoke'] as const)('polls while SignalR %s remains pending', async (step) => {
+    const connection = new Connection();
+    const pending = deferred<void>();
+    connection[step].mockReturnValueOnce(pending.promise);
+    const channel = open(connection);
+
+    await vi.advanceTimersByTimeAsync(8000);
+    expect(channel.setChannel).toHaveBeenLastCalledWith('polling');
+    expect(channel.ingest).toHaveBeenCalledOnce();
+    expect(channel.refresh).toHaveBeenCalledOnce();
+
+    pending.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(channel.setChannel).toHaveBeenLastCalledWith('live');
+    channel.dispose();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it('polls authoritative status after failed reconnect subscription, then stops polling on successful retry', async () => {
     const channel = open();
     await vi.advanceTimersByTimeAsync(0);
@@ -164,11 +182,25 @@ describe('run channel recovery', () => {
     expect(terminal).toBe(false);
     await vi.advanceTimersByTimeAsync(1);
     expect(terminal).toBe(true);
-    expect(channel.ingest).toHaveBeenCalledOnce();
+    expect(channel.ingest).toHaveBeenCalledTimes(2);
     expect(channel.setChannel).toHaveBeenLastCalledWith('live');
     channel.dispose();
     const reads = channel.refresh.mock.calls.length;
     await vi.advanceTimersByTimeAsync(60000);
     expect(channel.refresh).toHaveBeenCalledTimes(reads);
+  });
+
+  it('retries a missed replay while SignalR remains live', async () => {
+    const channel = open();
+    channel.ingest.mockRejectedValueOnce(new Error('replay unavailable'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(channel.ingest).toHaveBeenCalledOnce();
+    expect(channel.setChannel).toHaveBeenLastCalledWith('live');
+
+    await vi.advanceTimersByTimeAsync(16000);
+    expect(channel.ingest).toHaveBeenCalledTimes(2);
+    expect(channel.refresh).toHaveBeenCalledTimes(2);
+    expect(channel.setChannel).toHaveBeenLastCalledWith('live');
+    channel.dispose();
   });
 });

@@ -99,6 +99,8 @@ def test_unverified_drafts_are_never_streamed_and_control_publishes_only_support
             async def complete(self, request, *, cancel):
                 import json
                 result = {"segments": [{"id": "A1", "supported": False, "evidence": []}]}
+                if not analysis:
+                    result["segments"][0]["answers_question"] = False
                 return ModelResponse(text=json.dumps(result), usage=ModelUsage(prompt_tokens=20, completion_tokens=10),
                                      finished_at=datetime.now(timezone.utc))
 

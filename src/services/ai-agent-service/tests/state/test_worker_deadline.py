@@ -48,9 +48,9 @@ class FixtureCheckpoints:
         return self.latest
 
 
-def make_claimed(*, recovered):
+def make_claimed(*, recovered, deadline_after=0.5):
     started_at = datetime.now(timezone.utc)
-    deadline_at = started_at + timedelta(seconds=0.5)
+    deadline_at = started_at + timedelta(seconds=deadline_after)
     payload = make_execution_payload()
     envelope = make_envelope_for(
         str(uuid4()), str(uuid4()), str(uuid4()), payload, deadline_at=deadline_at,
@@ -63,7 +63,7 @@ def make_claimed(*, recovered):
     )
 
 
-@pytest.mark.parametrize("stage", ["route", "fresh", "resume"])
+@pytest.mark.parametrize("stage", ["route", "fresh", "checkpoint", "resume"])
 def test_claimed_worker_stops_in_flight_work_at_original_deadline(monkeypatch, stage):
     async def scenario():
         store = RecordingStore()
@@ -73,7 +73,7 @@ def test_claimed_worker_stops_in_flight_work_at_original_deadline(monkeypatch, s
             settings=WorkerSettings(worker_id="deadline-test"),
             checkpoint_store=checkpoints,
         )
-        claimed = make_claimed(recovered=stage == "resume")
+        claimed = make_claimed(recovered=stage in {"checkpoint", "resume"})
         started = False
         interrupted = False
 
@@ -97,6 +97,8 @@ def test_claimed_worker_stops_in_flight_work_at_original_deadline(monkeypatch, s
         monkeypatch.setattr(worker, "_execute_prepared", stall)
         if stage == "route":
             monkeypatch.setattr("messaging.worker.prepare_and_route", stall)
+        if stage == "checkpoint":
+            monkeypatch.setattr("messaging.worker.load_resume_payload", stall)
         if stage == "resume":
             execution_id = stable_execution_id(claimed.run_id)
             prepared = PreparedRun(
@@ -124,3 +126,112 @@ def test_claimed_worker_stops_in_flight_work_at_original_deadline(monkeypatch, s
         assert event.payload["fencing_token"] == str(claimed.fencing_token)
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(("stage", "lease_lost"), [
+    ("routing", False), ("generation", False), ("generation", True),
+], ids=["routing", "generation", "lease-loss-wins"])
+def test_claimed_worker_observes_a_cancel_recorded_after_work_started(monkeypatch, stage, lease_lost):
+    async def scenario():
+        started = asyncio.Event()
+        observed = asyncio.Event()
+        requested = asyncio.Event()
+        finalizations = []
+
+        class CancelIntentStore(RecordingStore):
+            async def has_cancel_intent(self, run_id):
+                return requested.is_set()
+
+            async def renew_lease(self, run_id, fencing_token, lease_seconds):
+                return not (lease_lost and requested.is_set())
+
+        class RecordingControl:
+            async def mark_cancelled_if_running(self, run_id, **kwargs):
+                assert requested.is_set()
+                finalizations.append(run_id)
+                return "cancelled"
+
+        async def wait_for_cancellation(cancel):
+            started.set()
+            try:
+                while True:
+                    cancel.raise_if_cancelled()
+                    await asyncio.sleep(0.005)
+            except PortError as error:
+                if error.code is AgentErrorCode.CANCELLED:
+                    observed.set()
+                raise
+
+        class BlockingModel:
+            async def stream_complete(self, request, *, cancel, on_delta):
+                await wait_for_cancellation(cancel)
+
+        if stage == "routing":
+            async def block_routing(context, *, cancel, **kwargs):
+                await wait_for_cancellation(cancel)
+
+            monkeypatch.setattr("messaging.worker.prepare_and_route", block_routing)
+
+        store = CancelIntentStore()
+        worker = ExecutionWorker(
+            store, ExecutionDependencies(model=BlockingModel()),
+            settings=WorkerSettings(worker_id="cancellation-test", renew_interval_seconds=0.01),
+            checkpoint_store=FixtureCheckpoints(), control_store=RecordingControl(),
+        )
+        claimed = make_claimed(recovered=False, deadline_after=10)
+        task = asyncio.create_task(worker.execute_claimed(claimed))
+        try:
+            async with asyncio.timeout(1):
+                await started.wait()
+                requested.set()
+                result = await task
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+        assert observed.is_set(), "The in-flight operation did not receive the worker's cancellation signal"
+        assert result.action == ("aborted_lease_lost" if lease_lost else "aborted_cancel")
+        assert finalizations == ([] if lease_lost else [claimed.run_id])
+        assert store.writes == []
+
+    asyncio.run(scenario())
+
+
+def test_checkpoint_storage_timeout_can_still_recover_before_the_job_deadline(monkeypatch):
+    async def storage_timeout(*args, **kwargs):
+        raise PortError(AgentErrorCode.TIMEOUT, "Temporary checkpoint read timeout", retryable=True)
+
+    monkeypatch.setattr("messaging.worker.load_resume_payload", storage_timeout)
+    store = RecordingStore()
+    worker = ExecutionWorker(
+        store, ExecutionDependencies(model=object()), settings=WorkerSettings(worker_id="recovery-test"),
+        checkpoint_store=FixtureCheckpoints(),
+    )
+
+    result = asyncio.run(worker.execute_claimed(make_claimed(recovered=True, deadline_after=10)))
+
+    assert result.action == "error_transient"
+    assert store.writes == []
+
+
+@pytest.mark.parametrize("payload", [b'{"context":', b'{"context":{}}', b"\xff"],
+                         ids=["truncated-json", "invalid-schema", "invalid-utf8"])
+def test_invalid_checkpoint_body_fails_safely_without_starting_a_model(monkeypatch, payload):
+    async def legacy_checkpoint(*args, **kwargs):
+        return None, payload
+
+    monkeypatch.setattr("messaging.worker.load_resume_payload", legacy_checkpoint)
+    store = RecordingStore()
+    worker = ExecutionWorker(
+        store, ExecutionDependencies(model=object()), settings=WorkerSettings(worker_id="checkpoint-test"),
+        checkpoint_store=FixtureCheckpoints(),
+    )
+
+    result = asyncio.run(worker.execute_claimed(make_claimed(recovered=True, deadline_after=10)))
+
+    assert result.action == "failed"
+    [(record, event)] = store.writes
+    assert record["error_code"] == "validation_error"
+    assert event.payload["error_code"] == "validation_error"
+    assert event.payload["error_message"] == "Kaydedilmiş checkpoint çalıştırma sözleşmesine uymuyor."

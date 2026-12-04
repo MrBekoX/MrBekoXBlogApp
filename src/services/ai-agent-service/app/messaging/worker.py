@@ -315,7 +315,9 @@ class _LeaseWatch:
         self._settings = settings
         self._interval = settings.renew_interval
         self._last_renew = 0.0
+        self._renew_lock = asyncio.Lock()
         self.lost = False
+        self.cancel_requested = False
         self._task: asyncio.Task[None] | None = None
         self._cancel: _WorkerCancel | None = None
 
@@ -325,29 +327,38 @@ class _LeaseWatch:
 
     async def _loop(self) -> None:
         try:
-            while not self.lost:
+            while not self.lost and not self.cancel_requested:
                 await asyncio.sleep(self._interval)
                 await self.renew()
         except asyncio.CancelledError:
             raise  # bastırılmaz [PY-ASYNCIO#C2]
 
     async def renew(self) -> bool:
-        self._last_renew = time.monotonic()
-        renewed = await self._store.renew_lease(
-            self._run_id, self._fencing_token, self._settings.lease_seconds
-        )
-        if not renewed:
-            self.lost = True
-            if self._cancel is not None:
-                self._cancel.cancel(
-                    "iş lease'i kaybedildi: iş başka bir denemece yeniden sahiplenildi"
-                )
-        return renewed
+        async with self._renew_lock:
+            if self.lost or self.cancel_requested:
+                return not self.lost
+            self._last_renew = time.monotonic()
+            renewed = await self._store.renew_lease(
+                self._run_id, self._fencing_token, self._settings.lease_seconds
+            )
+            if not renewed:
+                self.lost = True
+                if self._cancel is not None:
+                    self._cancel.cancel(
+                        "iş lease'i kaybedildi: iş başka bir denemece yeniden sahiplenildi"
+                    )
+            elif await self._store.has_cancel_intent(self._run_id):
+                # A running job's recorded intent leaves its lease intact.
+                # Signal the active graph/model without waiting for terminal writing.
+                self.cancel_requested = True
+                if self._cancel is not None:
+                    self._cancel.cancel("yürütme için iptal istendi")
+            return renewed
 
     async def heartbeat(self) -> None:
         """Graph ilerlemesi: yarı aralıktan uzun geçtiyse lease'i yenile."""
 
-        if self.lost or (time.monotonic() - self._last_renew) < (self._interval / 2):
+        if self.lost or self.cancel_requested or (time.monotonic() - self._last_renew) < (self._interval / 2):
             return
         await self.renew()
 
@@ -797,8 +808,7 @@ class ExecutionWorker:
             # Güvenli sınır: aktif iptal niyeti varsa yürütme BAŞLAMAZ; terminal
             # 'cancelled' geçişini B7'nin koşullu UPDATE'i üretir.
             if await self._store.has_cancel_intent(run_id):
-                await _release()
-                raise WorkerAborted("aborted_cancel", "aktif iptal niyeti var; yürütme başlatılmadı")
+                raise PortError(AgentErrorCode.CANCELLED, "aktif iptal niyeti var; yürütme başlatılmadı", port="worker")
 
             # İşin wire sürümünün DTO'suyla yeniden doğrulama (v1 işi v1, v2 işi v2;
             # intake doğrulamasının savunma tekrarı). Bozuk kalıcı payload
@@ -902,6 +912,7 @@ class ExecutionWorker:
                 raise WorkerAborted(
                     "aborted_lease_lost", "lease kaybedildi; sonuç yazılmaz (yeni sahibin yolu açık)"
                 )
+            cancel.raise_if_cancelled()
 
             return await self._finish_outcome(
                 claimed,
@@ -917,6 +928,7 @@ class ExecutionWorker:
                 ) from None
             if error.code is AgentErrorCode.CANCELLED:
                 await _release()
+                await self._mark_cancelled_terminal(claimed)
                 raise WorkerAborted(
                     "aborted_cancel", "iptal sinyali; terminal 'cancelled' B7'ye ait"
                 ) from None
@@ -1028,26 +1040,43 @@ class ExecutionWorker:
 
         execution_id = stable_execution_id(claimed.run_id)
         checkpoint = self._checkpoint_for(claimed)
-        try:
-            _envelope, payload = await load_resume_payload(
-                checkpoint, claimed.run_id, None, execution_id=execution_id
-            )
-        except PortError as error:
-            if error.code is AgentErrorCode.NOT_FOUND:
+        load_error: PortError | None = None
+        # Bound the read before entering recovery. Terminal writes and job
+        # transitions happen after this window, so a timeout cannot interrupt them.
+        async with _job_execution_window(claimed.deadline_at):
+            try:
+                _envelope, payload = await load_resume_payload(
+                    checkpoint, claimed.run_id, None, execution_id=execution_id
+                )
+            except PortError as error:
+                load_error = error
+        if load_error is not None:
+            if load_error.code is AgentErrorCode.NOT_FOUND:
                 return None  # taze yürütme
-            if error.code is AgentErrorCode.VALIDATION_ERROR:
+            if load_error.code is AgentErrorCode.VALIDATION_ERROR:
                 # Uyumsuz/başka çalışmaya ait checkpoint: anlaşılır terminal
                 # (plan A8); recovery tekrarları aynı hatayı üretir.
                 return await self._fail_now(
                     claimed,
-                    error_code=error.code,
-                    error_message=f"checkpoint'ten devam edilemedi: {error.message}",
+                    error_code=load_error.code,
+                    error_message=f"checkpoint'ten devam edilemedi: {load_error.message}",
                 )
             raise WorkerAborted(
-                "error_transient", f"checkpoint deposu arızası: {error.message}"
+                "error_transient", f"checkpoint deposu arızası: {load_error.message}"
             ) from None
 
-        stored = PreparedRun.model_validate_json(payload.decode("utf-8"))
+        try:
+            stored = PreparedRun.model_validate_json(payload)
+        except ValidationError:
+            stored = None
+        if stored is None:
+            # Pydantic validation details can contain saved question or context
+            # values. Do not carry the parsing exception into transport writes.
+            return await self._fail_now(
+                claimed,
+                error_code=AgentErrorCode.VALIDATION_ERROR,
+                error_message="Kaydedilmiş checkpoint çalıştırma sözleşmesine uymuyor.",
+            )
         if route_state is not None:
             route_state["intent"] = stored.route.intent
         if is_profile_bound(stored.context, stored.route.intent):

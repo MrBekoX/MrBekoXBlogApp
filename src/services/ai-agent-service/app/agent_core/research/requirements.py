@@ -111,8 +111,10 @@ def research_requirements(question: str, *, article_comparison: bool = False) ->
         return (
             ResearchRequirement("Explain the article's inward layer dependency direction.",
                                 "article_claim", (_DIRECTION, _DEPENDENCY)),
-            ResearchRequirement("Attribute the article's repository interface, implementation and runtime binding to the layers it actually specifies.",
-                                "article_claim", (_REPOSITORY, _INTERFACE, _IMPLEMENTATION, _LAYER, _DEPENDENCY_INJECTION)),
+            ResearchRequirement("Attribute the article's repository interface and its implementation to the layers it actually specifies.",
+                                "article_claim", (_REPOSITORY, _INTERFACE, _IMPLEMENTATION, _LAYER)),
+            ResearchRequirement("Explain how the article connects its repository interface to the implementation at runtime.",
+                                "article_claim", (_DEPENDENCY_INJECTION,)),
             ResearchRequirement("Compare the Microsoft guidance about repository layer placement and runtime dependency injection with the article.",
                                 "source", (_REPOSITORY, _INTERFACE, _IMPLEMENTATION, _LAYER, _DEPENDENCY_INJECTION)),
         )

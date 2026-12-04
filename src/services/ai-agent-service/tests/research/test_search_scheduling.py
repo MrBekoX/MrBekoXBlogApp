@@ -20,6 +20,7 @@ from agent_core.state.artifacts import InMemoryArtifactStore
 from agent_core.web.fetch import HttpFetcher
 from agent_core.web.models import FetchedContent
 from agent_core.web.settings import WebToolSettings
+from agent_core.web.source_policy import official_documentation_urls
 from agent_core.web.tools import build_web_tools
 
 
@@ -57,6 +58,34 @@ def comparison_snapshot() -> ArticleSnapshot:
     text = "Onion Architecture directs dependencies toward business policies."
     return ArticleSnapshot(article_id="architecture", article_revision=1, slug="architecture",
         title="Onion Architecture", language="en", content=text, content_hash=compute_content_hash(text), fetched_at=NOW)
+
+
+@pytest.mark.parametrize("all_documents", [True, False])
+def test_article_comparison_reserves_verification_budget_after_acquiring_both_named_documents(all_documents):
+    deps = make_deps(searches=2)
+    question = ("Bu yazıdaki .NET Onion Architecture yaklaşımında bağımlılık yönünü açıkla. EF Core repository'nin "
+                "arayüzü ve uygulaması hangi katmanlarda yer alır? Microsoft'un mimari rehberiyle karşılaştır.")
+    context = deps.context.model_copy(update={"question": question})
+    snapshot = comparison_snapshot()
+    documents = official_documentation_urls(question)
+    assert len(documents) == 2
+    sources = []
+    for index, url in enumerate(documents if all_documents else documents[:1]):
+        text = f"Architecture documentation discusses EF Core repository interfaces and dependencies. Edition {index}."
+        artifact = deps.tasks.artifacts.put(context.run_id, "source_page", text, created_at=NOW)
+        sources.append(SourceLedgerEntry(source_id=f"canonical-{index}", url=url, final_url=url, accessed_at=NOW,
+            content_hash=compute_content_hash(text), artifact_id=artifact.artifact_id))
+
+    async def scenario():
+        state = {"context": context, "snapshot": snapshot, "sources": sources}
+        plan = await make_plan(deps)(state)
+        permit = await deps.guard.reserve(BudgetKind.WEB_SEARCH_CALL)
+        await deps.guard.commit(permit, 1)
+        result = await make_coverage(deps)({**state, **plan})
+        assert bool(result["next_gather"]) is not all_documents
+        assert (await deps.guard.usage()).committed[BudgetKind.RESEARCH_ROUND] == (1 if all_documents else 2)
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize(("limit", "expected_second_wave"), [(2, 1), (4, 3)])

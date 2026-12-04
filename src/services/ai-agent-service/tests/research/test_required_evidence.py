@@ -28,6 +28,13 @@ def test_feature_proof_cannot_use_the_same_feature_for_missing_items():
     assert len(uncovered_requirements(parts, repeated, {"W1": "source"})) == 3
 
 
+def test_claude_md_requirement_accepts_official_project_context_wording():
+    claude = research_requirements(FEATURES)[0]
+    claim = GroundedClaim("CLAUDE.md her oturumda geçerli proje kuralları içindir.", ("W1",),
+                          ("CLAUDE.md provides always-on project context across sessions.",))
+    assert not uncovered_requirements((claude,), {"R1": (claim,)}, {"W1": "source"})
+
+
 def test_explicit_bounded_evidence_gap_is_distinct_from_the_user_seeking_a_fact():
     assert permits_evidence_gap("Yalnızca yayımlanmış birincil araştırmayla doğrula. Doğrulama yapılamıyorsa bunu açıkça belirt.")
     assert permits_evidence_gap("If the primary study cannot be verified, say so explicitly.")

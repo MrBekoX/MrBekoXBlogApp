@@ -61,7 +61,8 @@ from ..models import (
 )
 from ..ports import BudgetKind, ModelRequest, ProgressSink
 from ..state.events import NodeErrorRecord, usage_record_from_events
-from ..web.models import ExtractionStatus
+from ..state.state import merge_usage_events
+from ..web.models import ExtractionStatus, WebSourceRecord
 from .evaluation import assess_coverage, evaluate_claims
 from .models import (
     CoverageAssessment,
@@ -435,7 +436,7 @@ def make_gather_worker(deps: ResearchDeps) -> Callable[[GatherTask], Any]:
             raise  # cancelled/timeout/provider: terminal yola taşınır
 
         known_urls: set[str] = set()
-        records: list[Any] = []
+        records: list[WebSourceRecord] = []
         candidates = list(results or [])[: deps.config.max_candidates_per_query]
         for index, candidate in enumerate(candidates):
             deps.tasks.check_active()  # araç sınırları arası canlılık
@@ -489,28 +490,26 @@ def make_gather_worker(deps: ResearchDeps) -> Callable[[GatherTask], Any]:
         refs: list[Any] = []
         if records:
             assess_tool = deps.tools["assess_source"]
-            # Not: ``assess_many`` kümenin TÜMÜNÜ ``others`` olarak geçer; kayıt
-            # kendi içeriğiyle karşılaştırılıp kendi kopyası gibi işaretlenir
-            # (A6 bulgusu, A7-rapor.md §6). Burada her kayıt kendisi çıkarılarak
-            # değerlendirilir; A6 dosyaları bu fazda değiştirilmez.
-            assessments = [
-                await assess_tool.assess(
-                    record,
-                    others=[other for other in records if other is not record],
-                    cancel=deps.tasks.cancel,
-                )
+            ranked = [
+                (record, await assess_tool.assess(record, cancel=deps.tasks.cancel))
                 for record in records
             ]
-            by_url = {assessment.url: assessment for assessment in assessments}
-            for record in records:
+            ranked.sort(key=lambda item: (not item[0].full_page_read, item[1].priority_rank))
+            representatives: list[WebSourceRecord] = []
+            for record, assessment in ranked:
+                # Comparing every page against all its peers can mark both sides
+                # as duplicates. Point duplicates to an earlier eligible page.
+                if representatives:
+                    assessment = await assess_tool.assess(record, others=representatives, cancel=deps.tasks.cancel)
+                if record.full_page_read and assessment.duplicate_of is None:
+                    representatives.append(record)
                 ref = deps.tasks.artifacts.put(
                     run_id, "source_page", record.text, created_at=occurred
                 )
                 refs.append(ref)
-                assessment = by_url.get(record.final_url)
                 entries.append(
                     SourceLedgerEntry(
-                        source_id=record.to_source_reference().source_id or f"web:{record.final_url}",
+                        source_id=assessment.source_id,
                         url=record.url,
                         final_url=record.final_url,
                         title=record.title,
@@ -519,11 +518,11 @@ def make_gather_worker(deps: ResearchDeps) -> Callable[[GatherTask], Any]:
                         accessed_at=record.accessed_at,
                         content_hash=record.content_hash,
                         extraction_status=record.extraction_status.value,
-                        source_type=assessment.source_type.value if assessment else None,
-                        priority_rank=assessment.priority_rank if assessment else 2,
+                        source_type=assessment.source_type.value,
+                        priority_rank=assessment.priority_rank,
                         full_page_read=record.full_page_read,
                         artifact_id=ref.artifact_id,
-                        duplicate_of=assessment.duplicate_of if assessment else None,
+                        duplicate_of=assessment.duplicate_of,
                     )
                 )
         return {
@@ -920,10 +919,12 @@ def make_finalize(deps: ResearchDeps) -> Callable[[ResearchState], Any]:
             raise PortError(AgentErrorCode.PROVIDER_ERROR, "araştırma raporu yok", port="research.finalize")
         coverage = state.get("coverage")
         unresolved = list(coverage.unresolved_sub_questions) if coverage is not None else []
-        fresh = deps.tasks.take_events()
+        # A search adapter may also reserve and record model work on this guard.
+        # Include its events even when the surrounding tool has a local sink.
+        fresh = merge_usage_events(deps.tasks.take_events(), deps.guard.recorded_events)
         usage = usage_record_from_events(
             context.run_id,
-            list(state.get("usage_events") or []) + fresh,
+            merge_usage_events(list(state.get("usage_events") or []), fresh),
             duration_seconds=deps.deadline.elapsed() if deps.deadline else 0.0,
         )
         status = RunStatus.COMPLETED if report_model.completeness == "complete" else RunStatus.PARTIAL

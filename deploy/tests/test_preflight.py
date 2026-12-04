@@ -154,6 +154,28 @@ class PreflightTests(unittest.TestCase):
                    AGENT_LLM_STREAM_USAGE="yes")
         self.assertEqual([], module.validate_config(config))
 
+    def test_native_search_requires_an_unambiguous_official_credentials_boundary(self):
+        for change, invalid in (
+            ({"AGENT_WEB_SEARCH_PROVIDER": "openai", "AGENT_MAX_WEB_SEARCH_CALLS": "2"}, None),
+            ({"AGENT_WEB_SEARCH_PROVIDER": "unsupported"}, "AGENT_WEB_SEARCH_PROVIDER"),
+            ({"AGENT_WEB_SEARCH_PROVIDER": "openai", "AGENT_LLM_BASE_URL": "https://private-llm.test/v1"},
+             "AGENT_LLM_BASE_URL"),
+            ({"AGENT_WEB_SEARCH_PROVIDER": "openai", "AGENT_WEB_SEARCH_URL": "https://private-search.test/v1"},
+             "AGENT_WEB_SEARCH_URL"),
+            ({"AGENT_WEB_SEARCH_PROVIDER": "openai", "AGENT_WEB_SEARCH_API_KEY": "fixture-secret"},
+             "AGENT_WEB_SEARCH_API_KEY"),
+            ({"AGENT_MAX_WEB_SEARCH_CALLS": "-1"}, "AGENT_MAX_WEB_SEARCH_CALLS"),
+        ):
+            with self.subTest(settings=tuple(change), invalid=invalid):
+                config = release_config()
+                config["services"]["ai-agent"]["environment"].update(change)
+                errors = module.validate_config(config)
+                if invalid:
+                    self.assertIn(invalid, " ".join(errors))
+                    self.assertNotIn("fixture-secret", " ".join(errors))
+                else:
+                    self.assertEqual([], errors)
+
     def test_release_and_migration_drift_fail(self):
         for service in ("api", "frontend", "ai-agent", "agent-migrate", "rabbitmq-definitions"):
             config = release_config()

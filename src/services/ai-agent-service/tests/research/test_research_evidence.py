@@ -8,9 +8,16 @@ doğruluk garantisi yok — tasarım notu) ve rapor kaynak ayıklaması denetlen
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 from datetime import datetime, timezone
 
+from agent_core.budget.guard import BudgetGuard
+from agent_core.budget.policy import BudgetPolicy
+from agent_core.budget.store import PolicyBudgetStore
+from agent_core.graph.nodes import TaskContext
+from agent_core.models import BudgetProfile, ExecutionContext
+from agent_core.ports import WebSearchResult
 from agent_core.research.evaluation import (
     classify_support,
     evaluate_claims,
@@ -24,9 +31,12 @@ from agent_core.research.models import (
     SourceLedgerEntry,
     SupportKind,
 )
+from agent_core.research.nodes import ResearchDeps, make_evaluate, make_gather_worker
 from agent_core.research.planning import build_sub_questions, extract_claims
 from agent_core.research.report import SOURCE_ID_PATTERN, strip_fabricated_sources
 from agent_core.state.artifacts import InMemoryArtifactStore
+from agent_core.web.models import ExtractionStatus, WebSourceRecord
+from agent_core.web.tools import AssessSourceTool
 
 from .evidence_helpers import (
     CLAIM_1,
@@ -252,6 +262,46 @@ def test_evaluate_claims_skips_unreadable_and_duplicate_sources() -> None:
     )
     assert evidence
     assert {record.source_id for record in evidence} == {entry.source_id}
+
+
+def test_research_gather_keeps_one_ranked_representative_for_matching_document_pages():
+    mirror = "https://blog.example.net/queue-guide"
+    current = "https://docs.example.org/current/queue-guide"
+    previous = "https://docs.example.org/previous/queue-guide"
+    pages = {mirror: GUIDE_TEXT, current: GUIDE_TEXT, previous: GUIDE_TEXT + " Sürüm."}
+    context = ExecutionContext(run_id="duplicate-group", conversation_id="research", question=CLAIM_1, language="tr",
+        budget_profile=BudgetProfile(name="test", max_total_tokens=8000, max_model_calls=2, max_duration_seconds=30))
+    policy = BudgetPolicy()
+    guard = BudgetGuard(PolicyBudgetStore(policy), policy, context.run_id)
+    tasks = TaskContext(run_id=context.run_id, guard=guard, artifacts=InMemoryArtifactStore())
+
+    class Search:
+        async def search(self, query, **kwargs):
+            # Retrieve the lower-priority mirror first and a versioned copy later.
+            return [WebSearchResult(url=url, title="Queue guide", retrieved_at=NOW) for url in pages]
+
+    class Read:
+        async def read(self, url, **kwargs):
+            return WebSourceRecord(url=url, final_url=url, accessed_at=NOW, text=pages[url],
+                content_hash=_digest(pages[url]), extraction_status=ExtractionStatus.OK)
+
+    deps = ResearchDeps(context=context, route=None, model=None, content=None, policy=policy, guard=guard, tasks=tasks,
+        config=ResearchFlowConfig(), tools={"search_web": Search(), "read_source": Read(), "assess_source": AssessSourceTool()})
+
+    async def scenario():
+        gathered = await make_gather_worker(deps)({"query": CLAIM_1, "round": 1, "purpose": "claim_check",
+            "ref_id": _claim_1().claim_id, "sub_question": CLAIM_1})
+        by_url = {source.final_url: source for source in gathered["sources"]}
+        assert set(by_url) == set(pages)
+        representative = by_url[current]
+        assert representative.duplicate_of is None
+        assert by_url[mirror].duplicate_of == by_url[previous].duplicate_of == representative.source_id
+        result = await make_evaluate(deps)({**gathered, "claims": [_claim_1()]})
+        assert [evidence.source_id for evidence in result["evidence"]] == [representative.source_id]
+        assert result["evidence"][0].support is SupportKind.SUPPORTS
+        assert not result["errors"]
+
+    asyncio.run(scenario())
 
 
 # --- Rapor kaynak ayıklaması (plan kabul ölçütü) ------------------------------------

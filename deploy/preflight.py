@@ -215,6 +215,18 @@ def validate_config(config: dict) -> list[str]:
     api_mode = str(agent.get("AGENT_LLM_API_MODE") or "").strip()
     if api_mode and api_mode not in {"responses", "chat_completions"}:
         errors.append("AGENT_LLM_API_MODE must be responses or chat_completions")
+    search_provider = str(agent.get("AGENT_WEB_SEARCH_PROVIDER") or "").strip().lower()
+    if search_provider not in {"", "openai"}:
+        errors.append("AGENT_WEB_SEARCH_PROVIDER must be empty or openai")
+    if search_provider == "openai":
+        if not uses_openai:
+            errors.append("OpenAI web search requires the official AGENT_LLM_BASE_URL")
+        for key in ("AGENT_WEB_SEARCH_URL", "AGENT_WEB_SEARCH_API_KEY"):
+            if str(agent.get(key) or "").strip():
+                errors.append(f"Leave {key} empty when AGENT_WEB_SEARCH_PROVIDER is openai")
+    search_calls = str(agent.get("AGENT_MAX_WEB_SEARCH_CALLS") or "").strip()
+    if search_calls and not re.fullmatch(r"[0-9]+", search_calls):
+        errors.append("AGENT_MAX_WEB_SEARCH_CALLS must be a non-negative integer")
     output_token_parameter = str(agent.get("AGENT_LLM_OUTPUT_TOKEN_PARAMETER") or "").strip()
     if output_token_parameter and output_token_parameter not in {"max_tokens", "max_completion_tokens"}:
         errors.append("AGENT_LLM_OUTPUT_TOKEN_PARAMETER must be max_tokens or max_completion_tokens")

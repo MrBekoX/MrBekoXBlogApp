@@ -73,9 +73,10 @@ from .models import (
     SourceLedgerEntry,
     SupportKind,
 )
+from .passages import QuestionPage, select_question_passages
 from .planning import (
     build_sub_questions, claim_search_text, extract_claims, is_article_comparison_question, is_article_review_question,
-    iter_sentences, question_focus_terms, question_refinements, research_terms,
+    question_refinements,
 )
 from .semantic import semantic_coverage, verify_relations
 from .report import (
@@ -742,16 +743,12 @@ def build_research_system_prompt(language: str) -> str:
     return _RESEARCH_SYSTEM_TEMPLATE.format(language=language)
 
 
-def _question_sources(state: ResearchState, deps: ResearchDeps) -> list[GroundingEvidence]:
+def _question_sources(state: ResearchState, deps: ResearchDeps) -> list[tuple[SourceLedgerEntry, GroundingEvidence]]:
     """Extract bounded passages from successfully read, hash-checked pages."""
     context = state["context"]
-    terms = research_terms(context.question)
     snapshot = state.get("snapshot")
-    focus = question_focus_terms(context.question, snapshot.title if snapshot else "")
-    min_overlap = min(deps.config.min_claim_overlap, len(terms))
-    if not min_overlap:
-        return []
-    passages: list[tuple[int, int, int, GroundingEvidence]] = []
+    pages: list[QuestionPage] = []
+    by_id: dict[str, SourceLedgerEntry] = {}
     seen: set[str] = set()
     entries = sorted(state.get("sources") or [], key=lambda entry: (entry.priority_rank, entry.final_url))
     for entry in entries:
@@ -764,23 +761,15 @@ def _question_sources(state: ResearchState, deps: ResearchDeps) -> list[Groundin
             continue
         if compute_content_hash(text) != entry.content_hash:
             continue
-        best: tuple[int, int, int, int] | None = None
-        for start, end, sentence in iter_sentences(text):
-            if len(sentence) > 900:
-                continue
-            tokens = research_terms(sentence)
-            score = len(focus & tokens), len(terms & tokens)
-            if score[1] >= min_overlap and (best is None or score > best[:2]):
-                best = *score, start, end
-        if best is None:
-            continue
-        focus_matches, total_matches, start, end = best
-        excerpt = text[max(0, start - 200):end + 250]
-        evidence = GroundingEvidence(entry.source_id, excerpt, (entry.final_url,), allow_embedded_links=False)
-        passages.append((focus_matches, total_matches, entry.priority_rank, evidence))
+        pages.append(QuestionPage(entry.source_id, text, entry.priority_rank))
+        by_id[entry.source_id] = entry
         seen.add(entry.content_hash)
-    passages.sort(key=lambda item: (-item[0], -item[1], item[2]))
-    return [item[3] for item in passages[:5]]
+    passages = select_question_passages(context.question, snapshot.title if snapshot else "", pages)
+    sources = []
+    for index, passage in enumerate(passages, start=1):
+        entry = by_id[passage.source_id]
+        sources.append((entry, GroundingEvidence(f"W{index}", passage.text, (entry.final_url,), allow_embedded_links=False)))
+    return sources
 
 
 def _article_comparison_sources(state: ResearchState) -> list[GroundingEvidence]:
@@ -836,7 +825,7 @@ def make_report(deps: ResearchDeps) -> Callable[[ResearchState], Any]:
         context = state["context"]
         await _publish(deps.progress, context.run_id, ProgressKind.GENERATION_STARTED, "rapor üretiliyor")
         web_question = _uses_question_evidence(state)
-        question_sources = tuple(_question_sources(state, deps)) if web_question else None
+        question_sources = tuple(source for _, source in _question_sources(state, deps)) if web_question else None
         article_sources = tuple(_article_comparison_sources(state)) if web_question else ()
         if question_sources is not None and not question_sources:
             return {"draft_summary": ""}
@@ -952,10 +941,12 @@ def make_control(deps: ResearchDeps) -> Callable[[ResearchState], Any]:
                             for index, claim in enumerate(claims, start=1)]
         article_source_ids: set[str] = set()
         article_context_used = False
+        question_passages: list[tuple[SourceLedgerEntry, GroundingEvidence]] = []
         if web_question:
             article_sources = _article_comparison_sources(state) if article_comparison else []
             article_source_ids = {source.label for source in article_sources}
-            source_evidence = _question_sources(state, deps) + article_sources
+            question_passages = _question_sources(state, deps)
+            source_evidence = [source for _, source in question_passages] + article_sources
 
         async def verify_summary(answer: str, action_id: str):
             return await verify_answer(answer=answer, question=context.question, evidence=source_evidence,
@@ -979,7 +970,9 @@ def make_control(deps: ResearchDeps) -> Callable[[ResearchState], Any]:
                         verified = rechecked
             summary = verified.answer
             if web_question:
-                cited_entries = [entry for entry in entries if entry.source_id in verified.labels]
+                accepted_labels = set(verified.labels)
+                cited_entries = list({entry.source_id: entry for entry, source in question_passages
+                                      if source.label in accepted_labels}.values())
                 article_context_used = bool(article_source_ids.intersection(verified.labels))
                 summary_verified = bool(summary and verified.answers_all_parts and cited_entries
                                         and (not article_comparison or article_context_used))

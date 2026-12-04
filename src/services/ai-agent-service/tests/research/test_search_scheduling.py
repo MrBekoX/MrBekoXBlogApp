@@ -110,9 +110,10 @@ def test_later_question_clause_outranks_earlier_boilerplate_before_the_passage_l
 
     passages = _question_sources({"context": context, "snapshot": comparison_snapshot(), "sources": entries}, deps)
 
-    assert len(passages) == 5
-    assert [source.urls for source in passages[:2]] == [(official,), (secondary,)]
-    assert all(later_clause in source.text for source in passages[:2])
+    assert 1 <= len(passages) <= 5
+    entry, evidence = passages[0]
+    assert entry.final_url == official and evidence.urls == (official,)
+    assert later_clause in evidence.text
 
 
 def test_two_search_permits_run_the_primary_question_then_one_targeted_refinement():

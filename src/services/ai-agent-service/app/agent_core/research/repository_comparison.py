@@ -152,7 +152,7 @@ def _repository_binding(blocks: list[tuple[str, str]]) -> _RepositoryBinding | N
     return matches[0] if len(matches) == 1 else None
 
 
-def _article_evidence(text: str) -> tuple[_RepositoryBinding, tuple[str, ...], str | None] | None:
+def _article_evidence(text: str, *, require_layer_chain: bool) -> tuple[_RepositoryBinding, tuple[str, ...], str | None] | None:
     fenced = list(_FENCE.finditer(text))
     bodies = [match[2] for match in fenced]
     blocks = [(match["path"].replace("\\", "/"), body) for body in bodies if (match := _FILE.search(body))]
@@ -171,6 +171,10 @@ def _article_evidence(text: str) -> tuple[_RepositoryBinding, tuple[str, ...], s
         return None
     ref_quotes = [quote for left, right, quote in references
                   if left == binding.implementation_layer and right == binding.interface_layer]
+    chain = {("Application", "Domain"), ("Infrastructure", "Application")} if require_layer_chain else set()
+    chain_quotes = {(left, right): quote for left, right, quote in references if (left, right) in chain}
+    if not chain <= chain_quotes.keys():
+        return None
     interface = [(match[1].casefold(), line) for line in lines for match in _INTERFACE_PLACEMENT.finditer(_plain(line))]
     implementations = [((match[1] or match[2]).casefold(), line) for line in lines
                        for match in _IMPLEMENTATION_PLACEMENT.finditer(_plain(line))]
@@ -179,7 +183,7 @@ def _article_evidence(text: str) -> tuple[_RepositoryBinding, tuple[str, ...], s
     if {layer for layer, _ in implementations} != {binding.implementation_layer.casefold()}:
         return None
     table = next((line for line in lines if line.startswith("|") and _TABLE_CONFLICT.search(_plain(line))), None)
-    quotes = (*binding.quotes, inward[0], ref_quotes[0], interface[0][1], implementations[0][1])
+    quotes = (*binding.quotes, inward[0], ref_quotes[0], *chain_quotes.values(), interface[0][1], implementations[0][1])
     return binding, tuple(dict.fromkeys((*quotes, table) if table else quotes)), table
 
 
@@ -236,7 +240,9 @@ def build_documented_repository_comparison(
     """Return only independently demonstrated article and Microsoft facts."""
     if not _supported_question(question) or len(article_text) > 500_000:
         return None
-    article = _article_evidence(article_text)
+    require_layer_chain = all(re.search(rf"\b{layer}\b", _plain(question))
+                              for layer in ("domain", "application", "infrastructure"))
+    article = _article_evidence(article_text, require_layer_chain=require_layer_chain)
     web = _microsoft_evidence(official_docs)
     if not article or not web:
         return None
@@ -247,8 +253,11 @@ def build_documented_repository_comparison(
     extension = f"`{binding.extension}`"
     arrows = [f"Application → {_OUTER[target]}" for target in dict.fromkeys(_TABLE_CONFLICT.findall(_plain(table or "")))]
     if language.casefold().startswith("tr"):
+        chain = ("Domain iç katmandır ve altyapıya bağımlı değildir. Application, Domain’e bağımlıdır. "
+                 "Infrastructure, Application’a bağımlıdır. ") if require_layer_chain else ""
         answer = (
             f"Makalenin metninde ve proje referansında bağımlılık dış katmandan içe doğrudur. "
+            f"{chain}"
             f"{binding.implementation_layer}, {binding.interface_layer} katmanına bağımlıdır. "
             f"Repository arayüzü {interface} {binding.interface_layer} katmanında, EF Core uygulaması "
             f"{implementation} ise {binding.implementation_layer} katmanında bulunur.\n\n"
@@ -263,9 +272,11 @@ def build_documented_repository_comparison(
                        "gösterilir. Bu, metindeki kuralla ve proje referansıyla uyuşmaz. Yukarıdaki derleme yönü "
                        "metne ve proje referansına dayanır.")
     else:
+        chain = ("Domain is the inner layer and does not depend on Infrastructure. Application depends on Domain, "
+                 "and Infrastructure depends on Application. ") if require_layer_chain else ""
         answer = (
             f"The article’s prose and project reference point inward: {binding.implementation_layer} depends on "
-            f"{binding.interface_layer}. The repository interface {interface} lives in {binding.interface_layer}; "
+            f"{binding.interface_layer}. {chain}The repository interface {interface} lives in {binding.interface_layer}; "
             f"the EF Core implementation {implementation} lives in {binding.implementation_layer}.\n\n"
             f"At runtime, `Program.cs` calls {extension}, which binds the interface to its implementation "
             f"through the DI registration {registration}.\n\n"

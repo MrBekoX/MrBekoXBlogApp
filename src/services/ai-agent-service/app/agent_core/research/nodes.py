@@ -62,7 +62,6 @@ from ..models import (
     split_generation_delta,
 )
 from ..ports import BudgetKind, ModelRequest, ProgressSink
-from ..qa.text import salient_tokens
 from ..state.events import NodeErrorRecord, usage_record_from_events
 from ..state.state import merge_usage_events
 from ..web.models import ExtractionStatus, WebSourceRecord
@@ -74,7 +73,10 @@ from .models import (
     SourceLedgerEntry,
     SupportKind,
 )
-from .planning import build_sub_questions, extract_claims, iter_sentences, question_focus_terms
+from .planning import (
+    build_sub_questions, claim_search_text, extract_claims, is_article_comparison_question, is_article_review_question,
+    iter_sentences, question_focus_terms, question_refinements, research_terms,
+)
 from .semantic import semantic_coverage, verify_relations
 from .report import (
     assemble_report,
@@ -120,6 +122,10 @@ _DIRECT_RESEARCH_SYSTEM_TEMPLATE = (
     "Omit product background and usage instructions unless requested. Return only the answer text without "
     "headings, source labels or links. Verified references will be attached separately."
 )
+_ARTICLE_COMPARISON_INSTRUCTION = (
+    " Describe the article's approach only from ARTICLE excerpts, and the external guidance only from WEB passages. "
+    "Compare the actual positions and make the attribution explicit."
+)
 _WEB_URL = re.compile(r"https?://[^\s)>]+", re.IGNORECASE)
 
 
@@ -137,6 +143,12 @@ async def _remaining_search_calls(deps: ResearchDeps) -> int:
     limit = min(deps.policy.max_search_calls, usage.limits.get(kind, deps.policy.max_search_calls))
     consumed = sum(totals.get(kind, 0) for totals in (usage.committed, usage.reserved, usage.uncertain))
     return max(0, limit - consumed)
+
+
+def _uses_question_evidence(state: ResearchState) -> bool:
+    return state.get("snapshot") is not None and (
+        not state.get("claims") or not is_article_review_question(state["context"].question)
+    )
 
 
 async def _publish(
@@ -362,7 +374,7 @@ def make_plan(deps: ResearchDeps) -> Callable[[ResearchState], Any]:
         claims = list(state.get("claims") or [])
         questions = build_sub_questions(
             context.question,
-            claims,
+            [] if _uses_question_evidence(state) else claims,
             max_sub_questions=deps.policy.max_sub_questions,
             language=context.language,
         )
@@ -564,7 +576,7 @@ def make_evaluate(deps: ResearchDeps) -> Callable[[ResearchState], Any]:
         deps.tasks.check_active()
         claims = list(state.get("claims") or [])
         entries = list(state.get("sources") or [])
-        evidence, drops = evaluate_claims(
+        evidence, drops = ([], []) if _uses_question_evidence(state) else evaluate_claims(
             claims,
             entries,
             deps.tasks.artifacts,
@@ -616,24 +628,25 @@ def make_coverage(deps: ResearchDeps) -> Callable[[ResearchState], Any]:
 
         next_tasks: list[GatherTask] = []
         issued = set(state.get("queries_issued") or [])
-        if (uncovered or not claims) and round_number < deps.policy.max_research_rounds:
+        question_focused = _uses_question_evidence(state) or not claims
+        if (uncovered or question_focused) and round_number < deps.policy.max_research_rounds:
             search_slots = await _remaining_search_calls(deps)
             claim_queries: list[tuple[str, str]] = []
-            claim_by_id = {claim.claim_id: claim for claim in claims}
-            seen_queries = set(issued)
-            for claim_id in sorted(uncovered):
-                claim = claim_by_id.get(claim_id)
-                if claim is None or claim.text in seen_queries:
-                    continue
-                seen_queries.add(claim.text)
-                claim_queries.append((claim_id, claim.text))
-            if not claims:
-                refinement = _localized(
-                    context.language,
-                    tr="Konuya doğrudan yanıt veren birincil kaynakları bul.",
-                    en="Find primary sources that directly answer the question.",
-                )
-                claim_queries.append(("sq:0:refine", f"{context.question} {refinement}"))
+            if question_focused:
+                claim_queries = [(f"sq:0:refine:{index}", query)
+                    for index, query in enumerate(question_refinements(context.question, context.language))
+                    if query not in issued]
+            else:
+                claim_by_id = {claim.claim_id: claim for claim in claims}
+                for claim_id in sorted(uncovered):
+                    claim = claim_by_id.get(claim_id)
+                    if claim is None:
+                        continue
+                    query = claim_search_text(claim.text)
+                    if not query or query in issued:
+                        continue
+                    issued.add(query)
+                    claim_queries.append((claim_id, query))
             if claim_queries and search_slots == 0:
                 assessment = assessment.model_copy(update={"budget_note": _localized(
                     context.language,
@@ -673,7 +686,7 @@ def make_coverage(deps: ResearchDeps) -> Callable[[ResearchState], Any]:
                     GatherTask(
                         query=query,
                         round=round_number + 1,
-                        purpose="claim_check" if claims else "sub_question",
+                        purpose="sub_question" if question_focused else "claim_check",
                         ref_id=claim_id,
                         sub_question=sub_questions[0],
                     )
@@ -732,13 +745,13 @@ def build_research_system_prompt(language: str) -> str:
 def _question_sources(state: ResearchState, deps: ResearchDeps) -> list[GroundingEvidence]:
     """Extract bounded passages from successfully read, hash-checked pages."""
     context = state["context"]
-    terms = set(salient_tokens(context.question.partition("?")[0], min_length=3))
+    terms = research_terms(context.question)
     snapshot = state.get("snapshot")
     focus = question_focus_terms(context.question, snapshot.title if snapshot else "")
     min_overlap = min(deps.config.min_claim_overlap, len(terms))
     if not min_overlap:
         return []
-    evidence: list[GroundingEvidence] = []
+    passages: list[tuple[int, int, int, GroundingEvidence]] = []
     seen: set[str] = set()
     entries = sorted(state.get("sources") or [], key=lambda entry: (entry.priority_rank, entry.final_url))
     for entry in entries:
@@ -755,25 +768,46 @@ def _question_sources(state: ResearchState, deps: ResearchDeps) -> list[Groundin
         for start, end, sentence in iter_sentences(text):
             if len(sentence) > 900:
                 continue
-            tokens = set(salient_tokens(sentence, min_length=3))
+            tokens = research_terms(sentence)
             score = len(focus & tokens), len(terms & tokens)
             if score[1] >= min_overlap and (best is None or score > best[:2]):
                 best = *score, start, end
         if best is None:
             continue
-        _, _, start, end = best
+        focus_matches, total_matches, start, end = best
         excerpt = text[max(0, start - 200):end + 250]
-        evidence.append(GroundingEvidence(entry.source_id, excerpt, (entry.final_url,), allow_embedded_links=False))
+        evidence = GroundingEvidence(entry.source_id, excerpt, (entry.final_url,), allow_embedded_links=False)
+        passages.append((focus_matches, total_matches, entry.priority_rank, evidence))
         seen.add(entry.content_hash)
-        if len(evidence) == 5:
-            break
-    return evidence
+    passages.sort(key=lambda item: (-item[0], -item[1], item[2]))
+    return [item[3] for item in passages[:5]]
+
+
+def _article_comparison_sources(state: ResearchState) -> list[GroundingEvidence]:
+    snapshot = state.get("snapshot")
+    if snapshot is None or not is_article_comparison_question(state["context"].question):
+        return []
+    return [GroundingEvidence(f"A{index}", claim.text, role="article_claim", allow_embedded_links=False)
+            for index, claim in enumerate(state.get("claims") or [], start=1)
+            if snapshot.content[claim.char_start:claim.char_end] == claim.text][:3]
 
 
 def build_research_user_prompt(
-    state: ResearchState, question_sources: tuple[GroundingEvidence, ...] = ()
+    state: ResearchState, question_sources: tuple[GroundingEvidence, ...] | None = None,
 ) -> str:
     """CONTEXT: yalnız doğrulanmış (supports/contradicts) kanıt satırları + iddialar."""
+    question = state["context"].question
+    if question_sources is not None:
+        passages = []
+        for source in question_sources:
+            if source.role == "article_claim":
+                passages.append(f"[{source.label}] ARTICLE: {source.text}")
+            else:
+                url = urlsplit(source.urls[0])
+                passages.append(f"[{source.label}] WEB ({url.hostname}{url.path}): {source.text}")
+        context_text = "\n\n".join(passages)
+        return f"CONTEXT:\n{context_text}\n\n---\n\nARAŞTIRMA SORUSU: {question}"
+
     claims = list(state.get("claims") or [])
     evidence = [
         record
@@ -786,10 +820,6 @@ def build_research_user_prompt(
         f"destek: {record.support.value}) {record.excerpt}"
         for record in evidence
     ]
-    for source in question_sources:
-        url = urlsplit(source.urls[0])
-        context_lines.append(f"[{source.label}] ({url.hostname}{url.path}) {source.text}")
-    question = state["context"].question
     sections = [
         "CONTEXT:\n" + ("\n\n".join(context_lines) if context_lines else "(kanıt yok)"),
         "MAKALE İDDIALARI:\n" + ("\n".join(f"- {text}" for text in claim_by_id.values()) or "(boş)"),
@@ -805,14 +835,17 @@ def make_report(deps: ResearchDeps) -> Callable[[ResearchState], Any]:
         deps.tasks.check_active()
         context = state["context"]
         await _publish(deps.progress, context.run_id, ProgressKind.GENERATION_STARTED, "rapor üretiliyor")
-        web_question = state.get("snapshot") is not None and not state.get("claims")
-        question_sources = tuple(_question_sources(state, deps)) if web_question else ()
-        if web_question and not question_sources:
+        web_question = _uses_question_evidence(state)
+        question_sources = tuple(_question_sources(state, deps)) if web_question else None
+        article_sources = tuple(_article_comparison_sources(state)) if web_question else ()
+        if question_sources is not None and not question_sources:
             return {"draft_summary": ""}
         system = (_DIRECT_RESEARCH_SYSTEM_TEMPLATE.format(language=context.language) if web_question
                   else build_research_system_prompt(context.language))
+        if article_sources:
+            system += _ARTICLE_COMPARISON_INSTRUCTION
         request = ModelRequest(
-            prompt=build_research_user_prompt(state, question_sources),
+            prompt=build_research_user_prompt(state, question_sources + article_sources if question_sources is not None else None),
             system=system,
             metadata={"run_id": context.run_id, "flow": "article_research", "mode": deps.mode.value},
         )
@@ -863,6 +896,8 @@ def make_control(deps: ResearchDeps) -> Callable[[ResearchState], Any]:
         deps.tasks.check_active()
         context = state["context"]
         claims = list(state.get("claims") or [])
+        web_question = _uses_question_evidence(state) or not claims
+        article_comparison = web_question and is_article_comparison_question(context.question)
         evidence = list(state.get("evidence") or [])
         entries = list(state.get("sources") or [])
         coverage = state.get("coverage")
@@ -872,12 +907,16 @@ def make_control(deps: ResearchDeps) -> Callable[[ResearchState], Any]:
 
         valid_ids = {entry.source_id for entry in entries}
         summary, removed = strip_fabricated_sources(draft_summary, valid_ids)
-        if not claims:
+        if web_question:
             summary, _ = strip_fabricated_sources(summary, set())
         errors: list[NodeErrorRecord] = []
-        evidence, verification_events, relations_verified = await verify_relations(
-            claims=claims, evidence=evidence, model=deps.model, guard=deps.guard,
-            cancel=deps.tasks.cancel, deadline=deps.deadline)
+        if web_question:
+            # The focused report is a question answer, not a claim-by-claim audit.
+            claims, evidence, verification_events, relations_verified = [], [], [], True
+        else:
+            evidence, verification_events, relations_verified = await verify_relations(
+                claims=claims, evidence=evidence, model=deps.model, guard=deps.guard,
+                cancel=deps.tasks.cancel, deadline=deps.deadline)
         plan_model = state.get("plan")
         sub_questions = list(plan_model.sub_questions) if plan_model is not None else [context.question]
         uncovered, contradicted, unresolved = semantic_coverage(claims, evidence, sub_questions)
@@ -911,19 +950,23 @@ def make_control(deps: ResearchDeps) -> Callable[[ResearchState], Any]:
             for index, entry in enumerate(cited_entries, start=1)]
         source_evidence += [GroundingEvidence(f"A{index}", claim.text, role="article_claim")
                             for index, claim in enumerate(claims, start=1)]
-        if not claims:
-            source_evidence = _question_sources(state, deps)
+        article_source_ids: set[str] = set()
+        article_context_used = False
+        if web_question:
+            article_sources = _article_comparison_sources(state) if article_comparison else []
+            article_source_ids = {source.label for source in article_sources}
+            source_evidence = _question_sources(state, deps) + article_sources
 
         async def verify_summary(answer: str, action_id: str):
             return await verify_answer(answer=answer, question=context.question, evidence=source_evidence,
                 model=deps.model, guard=deps.guard, action_id=action_id, cancel=deps.tasks.cancel,
                 deadline=deps.deadline, events_sink=verification_events,
-                require_question_answer=not claims, require_complete_answer=not claims)
+                require_question_answer=web_question, require_complete_answer=web_question)
 
         try:
             verified = await verify_summary(summary, "research:verify")
             omitted_segments = bool(verified.rejected)
-            if not claims and verified.answer and omitted_segments and not verified.answers_all_parts:
+            if web_question and verified.answer and omitted_segments and not verified.answers_all_parts:
                 # The coverage proof should describe the text the reader will actually see.
                 try:
                     rechecked = await verify_summary(verified.answer, "research:verify-retained")
@@ -935,11 +978,13 @@ def make_control(deps: ResearchDeps) -> Callable[[ResearchState], Any]:
                     if rechecked.answers_all_parts:
                         verified = rechecked
             summary = verified.answer
-            summary_verified = bool(summary) and (verified.answers_all_parts if not claims else not verified.rejected)
-            if not claims and summary:
+            if web_question:
                 cited_entries = [entry for entry in entries if entry.source_id in verified.labels]
-                if verified.answers_all_parts:
-                    coverage = coverage.model_copy(update={"unresolved_sub_questions": []})
+                article_context_used = bool(article_source_ids.intersection(verified.labels))
+                summary_verified = bool(summary and verified.answers_all_parts and cited_entries
+                                        and (not article_comparison or article_context_used))
+            else:
+                summary_verified = bool(summary) and not verified.rejected
             if omitted_segments or verified.rejected:
                 errors.append(_error_record("research:summary:unsupported", "research.control",
                     PortError(AgentErrorCode.VALIDATION_ERROR, "Unsupported summary claims were omitted"), occurred_at=_now()))
@@ -948,7 +993,9 @@ def make_control(deps: ResearchDeps) -> Callable[[ResearchState], Any]:
                 raise
             summary = ""
             errors.append(_error_record("research:summary:verification", "research.control", error, occurred_at=_now()))
-        if not summary and not claims:
+        if web_question:
+            coverage = coverage.model_copy(update={"unresolved_sub_questions": [] if summary_verified else [context.question]})
+        if not summary and web_question:
             summary = _localized(
                 context.language,
                 tr="Soruyu yanıtlamaya yeterli dış kaynak kanıtı doğrulanamadı.",
@@ -966,7 +1013,7 @@ def make_control(deps: ResearchDeps) -> Callable[[ResearchState], Any]:
             if claim_id in claim_by_id
         ]
         complete = not coverage.uncovered_claim_ids and not coverage.unresolved_sub_questions and summary_verified and relations_verified
-        if complete and not claims:
+        if complete and web_question:
             note = _localized(
                 context.language,
                 tr="araştırma sorusunun yanıtı dış kaynakla doğrulandı",
@@ -1026,6 +1073,8 @@ def make_control(deps: ResearchDeps) -> Callable[[ResearchState], Any]:
             completeness_note=note,
             language=context.language,
             generated_at=_now(),
+            question_focused=web_question,
+            article_context_used=article_context_used and bool(cited_entries),
         )
         await _publish_delta(deps.progress, context.run_id, report_model.text)
         return {"report": report_model, "errors": errors, "usage_events": verification_events,

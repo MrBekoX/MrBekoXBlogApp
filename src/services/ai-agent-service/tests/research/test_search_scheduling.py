@@ -12,10 +12,10 @@ from agent_core.budget.policy import BudgetPolicy
 from agent_core.budget.store import PolicyBudgetStore
 from agent_core.errors import AgentErrorCode, PortError
 from agent_core.graph.nodes import TaskContext
-from agent_core.models import BudgetProfile, ExecutionContext
+from agent_core.models import ArticleSnapshot, BudgetProfile, ExecutionContext, compute_content_hash
 from agent_core.ports import BudgetKind, WebSearchResult
-from agent_core.research.models import ClaimRecord, ResearchFlowConfig
-from agent_core.research.nodes import ResearchDeps, make_coverage, make_gather_worker, make_plan
+from agent_core.research.models import ClaimEvidenceRecord, ClaimRecord, ResearchFlowConfig, SourceLedgerEntry, SupportKind
+from agent_core.research.nodes import ResearchDeps, _question_sources, make_coverage, make_gather_worker, make_plan
 from agent_core.state.artifacts import InMemoryArtifactStore
 from agent_core.web.fetch import HttpFetcher
 from agent_core.web.models import FetchedContent
@@ -25,6 +25,10 @@ from agent_core.web.tools import build_web_tools
 
 NOW = datetime(2026, 12, 4, 12, tzinfo=timezone.utc)
 QUESTION = "How does the documented queue behavior work?"
+MULTI_CLAUSE_QUESTION = (
+    "How does Onion Architecture organize dependencies? "
+    "Where do EF Core repository interfaces belong, and how does dependency injection connect implementations?"
+)
 
 
 def make_deps(*, searches: int, rounds: int = 2) -> ResearchDeps:
@@ -47,6 +51,68 @@ def claims() -> list[ClaimRecord]:
     )
     return [ClaimRecord(claim_id=f"claim-{index}", article_id="article", article_revision=1,
         text=statement, char_start=0, char_end=len(statement)) for index, statement in enumerate(statements)]
+
+
+def comparison_snapshot() -> ArticleSnapshot:
+    text = "Onion Architecture directs dependencies toward business policies."
+    return ArticleSnapshot(article_id="architecture", article_revision=1, slug="architecture",
+        title="Onion Architecture", language="en", content=text, content_hash=compute_content_hash(text), fetched_at=NOW)
+
+
+@pytest.mark.parametrize(("limit", "expected_second_wave"), [(2, 1), (4, 3)])
+def test_focused_searches_use_remaining_slots_for_distinct_user_clauses_after_lexical_claim_support(limit, expected_second_wave):
+    deps = make_deps(searches=limit)
+    context = deps.context.model_copy(update={"question": MULTI_CLAUSE_QUESTION})
+    snapshot = comparison_snapshot()
+    claim = ClaimRecord(claim_id="claim-architecture", article_id=snapshot.article_id,
+        article_revision=1, text=snapshot.content, char_start=0, char_end=len(snapshot.content))
+    raw_support = ClaimEvidenceRecord(evidence_id="raw-span", claim_id=claim.claim_id, source_id="web-source",
+        url="https://docs.example.org/architecture", excerpt=claim.text, char_start=0, char_end=len(claim.text),
+        source_content_hash=snapshot.content_hash, support=SupportKind.SUPPORTS, rationale="Raw lexical overlap")
+
+    async def scenario():
+        state = {"context": context, "snapshot": snapshot, "claims": [claim]}
+        first = await make_plan(deps)(state)
+        assert [task["query"] for task in first["next_gather"]] == [MULTI_CLAUSE_QUESTION]
+        permit = await deps.guard.reserve(BudgetKind.WEB_SEARCH_CALL)
+        await deps.guard.commit(permit, 1)
+
+        second = await make_coverage(deps)({**state, **first, "evidence": [raw_support]})
+        tasks = second["next_gather"]
+        assert len(tasks) == expected_second_wave
+        assert all(task["purpose"] == "sub_question" for task in tasks)
+        assert tasks[0]["query"].startswith(MULTI_CLAUSE_QUESTION)
+        assert all(task["query"] != claim.text for task in tasks)
+        assert len({task["query"] for task in tasks}) == expected_second_wave
+        if limit == 4:
+            assert tasks[1]["query"].endswith("How does Onion Architecture organize dependencies?")
+            assert tasks[2]["query"].endswith("how does dependency injection connect implementations?")
+
+    asyncio.run(scenario())
+
+
+def test_later_question_clause_outranks_earlier_boilerplate_before_the_passage_limit():
+    deps = make_deps(searches=4)
+    context = deps.context.model_copy(update={"question": MULTI_CLAUSE_QUESTION})
+    official = "https://docs.example.org/z-repository"
+    secondary = "https://a.example.net/repository"
+    later_clause = "EF Core repository interfaces belong in Application and dependency injection connects implementations."
+    candidates = [(f"https://docs.example.org/guide/{index}",
+        f"Onion Architecture organizes dependencies across application boundaries. Section {index} of this guide.", 0)
+        for index in range(6)]
+    candidates.extend([(secondary, later_clause + " The reference example is illustrative.", 2), (official, later_clause, 0)])
+    entries = []
+    for index, (url, text, rank) in enumerate(candidates):
+        ref = deps.tasks.artifacts.put(context.run_id, "source_page", text, created_at=NOW)
+        entries.append(SourceLedgerEntry(source_id=f"source-{index}", url=url, final_url=url, accessed_at=NOW,
+            content_hash=compute_content_hash(text), extraction_status="ok", full_page_read=True,
+            priority_rank=rank, artifact_id=ref.artifact_id))
+
+    passages = _question_sources({"context": context, "snapshot": comparison_snapshot(), "sources": entries}, deps)
+
+    assert len(passages) == 5
+    assert [source.urls for source in passages[:2]] == [(official,), (secondary,)]
+    assert all(later_clause in source.text for source in passages[:2])
 
 
 def test_two_search_permits_run_the_primary_question_then_one_targeted_refinement():

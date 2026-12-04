@@ -110,7 +110,11 @@ def test_article_reference_keeps_article_flow_even_with_author_mention() -> None
     "Bu yazıdaki Claude Code Plan Mode ne işe yarıyor? Resmî Claude Code belgelerine dayanarak açıkla.",
     "Bu yazıda Claude Code Plan Mode nasıl çalışıyor? Resmî belgelere dayanarak açıkla.",
     "How does Claude Code Plan Mode work in this article? Cite the official documentation.",
-], ids=["turkish-relative-locative", "turkish-locative", "english-control"])
+    "Claude Code’da proje kapsamındaki MCP sunucusu ayarı ekip arkadaşlarıyla nasıl paylaşılır? Resmî Claude Code belgelerine dayanarak açıkla.",
+    "Claude Code’da CLAUDE.md, Skills, hooks ve MCP hangi ayrı görevleri üstlenir? Her biri için ne zaman tercih edileceğini resmî Claude Code belgelerine dayanarak karşılaştır.",
+    "Claude Code Mods’un ekip üretkenliğini yüzde kaç artırdığını gösteren kamuya açık, bağımsız ve kontrollü bir çalışma var mı? Örneklem sayısını, karşılaştırma grubunu ve ölçülen sonucu yalnızca yayımlanmış birincil araştırmayla doğrula. Doğrulama yapılamıyorsa bunu açıkça belirt.",
+], ids=["turkish-relative-locative", "turkish-locative", "english-control",
+        "mcp-project", "multiple-tools", "external-evidence"])
 def test_explicit_article_research_is_not_overridden_by_a_standalone_profile_project_alias(question):
     identity = ProfileIdentity("Sample Author", ("Sample Author",), ("Claude Code",))
     context = make_context(question=question, article_id="post-1", mode_preference="deep_research",
@@ -128,8 +132,12 @@ def test_explicit_article_research_is_not_overridden_by_a_standalone_profile_pro
     ("Bu yazıdaki blog sahibinin telefon numarası nedir?", RunIntent.PROFILE, SourceScope.PROFILE),
     ("Bu yazıdaki Sample Author hangi üniversitede okudu?", RunIntent.PROFILE, SourceScope.PROFILE),
     ("Bu yazıdaki Claude Code projesinin ekip üyesinin telefon numarası nedir?", RunIntent.PROFILE, SourceScope.PROFILE),
+    ("Claude Code projesinin ekip üyesinin telefon numarası nedir?", RunIntent.PROFILE, SourceScope.PROFILE),
+    ("Yazarın Claude Code projesindeki rolü nedir?", RunIntent.PROFILE, SourceScope.PROFILE),
+    ("What is the author's role in the Claude Code project?", RunIntent.PROFILE, SourceScope.PROFILE),
     ("Ben kimim? Bu yazıdaki Claude Code hakkında bilgi ver.", RunIntent.GENERAL, SourceScope.GENERAL),
-], ids=["strong-owner-privacy", "canonical-owner", "alias-sensitive-privacy", "visitor-identity"])
+], ids=["strong-owner-privacy", "canonical-owner", "alias-sensitive-privacy",
+        "unanchored-alias-sensitive-privacy", "turkish-author-role", "english-author-role", "visitor-identity"])
 def test_explicit_article_research_preserves_owner_and_visitor_privacy(question, intent, scope):
     identity = ProfileIdentity("Sample Author", ("Sample Author",), ("Claude Code",))
     context = make_context(question=question, article_id="post-1", mode_preference="deep_research",

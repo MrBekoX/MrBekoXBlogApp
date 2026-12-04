@@ -94,7 +94,7 @@ def build_deep_research_graph(deps: ResearchDeps):
     graph.add_edge(START, "validate")
     graph.add_edge("validate", "extract")
     graph.add_edge("extract", "plan")
-    graph.add_conditional_edges("plan", dispatch_gather, ["gather_worker", "compare"])
+    graph.add_conditional_edges("plan", dispatch_gather, ["gather_worker", "evaluate"])
     graph.add_edge("gather_worker", "evaluate")
     graph.add_edge("evaluate", "coverage")
     graph.add_conditional_edges("coverage", after_coverage, ["gather_worker", "compare"])

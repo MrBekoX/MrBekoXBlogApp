@@ -39,10 +39,17 @@ __all__ = [
 
 #: A1 kanonik web kaynak kimliği biçimi: ``web:<sha256[:16]>:<YYYYMMDDTHHMMSSZ>``.
 SOURCE_ID_PATTERN = re.compile(r"web:[0-9a-f]{16}:\d{8}T\d{6}Z")
+_MARKDOWN_PUNCTUATION = re.compile(r"([\\\[\]()!<>`*_~|])")
+_TITLE_URL = re.compile(r"\b(?:https?://|www\.)\S+", re.IGNORECASE)
 
 _COMPLETION_TAIL = (
     "Kanıt destek sınıflaması sezgiseldir; hatasız doğruluk garantisi yoktur."
 )
+
+
+def _source_title(title: str) -> str:
+    text = _TITLE_URL.sub("[URL]", " ".join(title.split()))
+    return _MARKDOWN_PUNCTUATION.sub(r"\\\1", text)
 
 
 def strip_fabricated_sources(
@@ -237,6 +244,9 @@ def assemble_report(
         "kanıtla karşılaştırır; iddia başına sonuç Karşılaştırma bölümündedir.",
         f"This report compares {claim_count} claim(s) of '{snapshot_title or 'the article'} "
         "with external evidence; per-claim results are in the Comparison section.",
+    ) if claims else tr_or(
+        "Soruyla eşleşen makale iddiası seçilemedi. Soru dış kaynaklar üzerinden araştırıldı.",
+        "The research selected no matching article claims. The question was researched using external sources.",
     )
     comparison_lines = [
         f"- {note.claim_id}: {note.relation} — {note.detail}" for note in comparison
@@ -264,7 +274,9 @@ def assemble_report(
     uncertainties.append(_COMPLETION_TAIL)
 
     source_lines = [
-        f"- [{entry.source_id}] {entry.title or tr_or('başlıksız', 'untitled')} — {entry.final_url}"
+        f"- [{entry.source_id}] "
+        f"{_source_title(entry.title or tr_or('başlıksız', 'untitled'))}"
+        f" — {entry.final_url}"
         + (
             f" ({tr_or('erişim', 'accessed')}: {entry.accessed_at.strftime('%Y-%m-%d %H:%M UTC')})"
         )
@@ -279,6 +291,17 @@ def assemble_report(
     completeness_label = (
         tr_or("tam", "complete") if completeness == "complete" else tr_or("kısmi", "partial")
     )
+    comparison_sections = []
+    if claims:
+        comparison_sections = [
+            tr_or("## Karşılaştırma", "## Comparison") + "\n\n" + "\n".join(comparison_lines),
+            tr_or("## Bulgular", "## Findings") + "\n\n" + (
+                "\n\n".join(finding_lines) if finding_lines else tr_or(
+                    "- Kanıt taşıyan alt soru yok; bulgu üretilmedi.",
+                    "- No sub-question carried evidence; no findings produced.",
+                )
+            ),
+        ]
 
     sections = [
         f"# {tr_or('Derin Araştırma Raporu', 'Deep Research Report')}",
@@ -286,15 +309,7 @@ def assemble_report(
         tr_or("## Kapsam", "## Scope") + "\n\n" + "\n".join(scope_lines),
         tr_or("## Tarih", "## Date") + f"\n\n{generated_at.strftime('%Y-%m-%d %H:%M UTC')}",
         tr_or("## Makaleyle ilişki", "## Relation to the article") + f"\n\n{article_relation}",
-        tr_or("## Karşılaştırma", "## Comparison")
-        + "\n\n"
-        + ("\n".join(comparison_lines) if comparison_lines else tr_or("- (iddia yok)", "- (no claims)")),
-        tr_or("## Bulgular", "## Findings")
-        + "\n\n"
-        + ("\n\n".join(finding_lines) if finding_lines else tr_or(
-            "- Kanıt taşıyan alt soru yok; bulgu üretilmedi.",
-            "- No sub-question carried evidence; no findings produced.",
-        )),
+        *comparison_sections,
         tr_or("## Belirsizlikler", "## Uncertainties") + "\n\n" + "\n".join(f"- {u}" for u in uncertainties),
         tr_or("## Kaynaklar", "## Sources")
         + "\n\n"

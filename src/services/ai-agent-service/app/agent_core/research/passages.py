@@ -34,17 +34,18 @@ _TURKISH_STEMS = (
     ("baglan", "connect"), ("bilesen", "component"), ("calisma", "runtime"), ("depoda", "repository"),
     ("dosya", "file"), ("duzenle", "edit"), ("ekip", "team"), ("erisim", "access"), ("etkin", "enable"),
     ("gorev", "use"), ("iletis", "connect"), ("izin", "permission"), ("katman", "layer"),
-    ("kapsam", "scope"), ("kok", "root"), ("komut", "command"), ("kullan", "use"),
+    ("kapsam", "scope"), ("kok", "root"), ("komut", "command"), ("kullanici", "user"), ("kullan", "use"),
     ("karsilastir", "compare"), ("orneklem", "sample"), ("otomati", "automatic"), ("paylas", "share"),
     ("proje", "project"), ("sunucu", "server"), ("surum", "version"), ("tetik", "trigger"),
     ("uygulam", "implementation"), ("yapilandir", "configuration"), ("arayuz", "interface"),
-    ("yonu", "direction"),
+    ("yerel", "local"), ("yonu", "direction"),
 )
 _WORD_FORMS = {
     "accepts": "accept", "accepting": "accept", "automatically": "automatic",
     "config": "configuration", "configured": "configuration", "configures": "configuration",
     "connects": "connect", "connecting": "connect", "edited": "edit", "editing": "edit",
-    "implements": "implementation", "implemented": "implementation", "shared": "share", "sharing": "share",
+    "implements": "implementation", "implemented": "implementation", "scoped": "scope",
+    "shared": "share", "sharing": "share",
 }
 _SOFT_TERMS = frozenset({"application", "architecture", "background", "feature", "mode", "reference", "use", "which"})
 
@@ -72,6 +73,7 @@ class _Candidate:
     facets: frozenset[str]
     relevance: int
     has_answer_signal: bool
+    scope_rank: int
 
 
 def _canonical_word(word: str) -> str:
@@ -133,7 +135,7 @@ def _is_heading(text: str) -> bool:
 
 
 def _page_candidates(
-    page: QuestionPage, terms: set[str], focus: set[str], phrases: set[str], window: int,
+    page: QuestionPage, terms: set[str], focus: set[str], phrases: set[str], scopes: set[str], window: int,
 ) -> list[_Candidate]:
     text = page.text
     candidates: list[_Candidate] = []
@@ -175,18 +177,25 @@ def _page_candidates(
         folded_excerpt = fold_text(excerpt)
         actions = len({_canonical_word(word) for word in _ACTION.findall(folded_excerpt)})
         described_behavior = len(set(_BEHAVIOR.findall(folded_excerpt)))
-        heading_hits = len(features(*heading)[0] & focus) if _is_heading(text[heading[0]:heading[1]]) else 0
+        heading_words, heading_phrases = features(*heading) if _is_heading(text[heading[0]:heading[1]]) else (set(), set())
+        heading_hits = len(heading_words & focus)
+        section_scopes = {phrase for phrase in heading_phrases if phrase.endswith(" scope")}
+        has_answer_signal = bool(actions or described_behavior)
+        scope_rank = 0
+        if scopes and section_scopes and has_answer_signal and end - start > heading[1] - heading[0]:
+            scope_rank = 1 if scopes & section_scopes else -1
         facets = frozenset((focus_hits - _SOFT_TERMS) | phrase_hits)
         # Definition and procedure signals distinguish an answer-bearing body
         # from a nav link that only repeats the same product and feature names.
         relevance = (8 * len(focus_hits) + 2 * len(shared) + 5 * len(phrase_hits) + 4 * min(actions, 6)
                      + 3 * heading_hits + 18 * min(described_behavior, 3))
-        candidates.append(_Candidate(page, start, end, facets, relevance, bool(actions or described_behavior)))
+        candidates.append(_Candidate(page, start, end, facets, relevance, has_answer_signal, scope_rank))
         if len(candidates) == 2 * _PAGE_CANDIDATES:
-            candidates.sort(key=lambda candidate: (not candidate.has_answer_signal, -candidate.relevance, candidate.start))
+            candidates.sort(key=lambda candidate: (-candidate.scope_rank, not candidate.has_answer_signal,
+                -candidate.relevance, candidate.start))
             del candidates[_PAGE_CANDIDATES:]
-    return sorted(candidates, key=lambda candidate: (not candidate.has_answer_signal, -candidate.relevance,
-        candidate.start))[:_PAGE_CANDIDATES]
+    return sorted(candidates, key=lambda candidate: (-candidate.scope_rank, not candidate.has_answer_signal,
+        -candidate.relevance, candidate.start))[:_PAGE_CANDIDATES]
 
 
 def select_question_passages(
@@ -202,13 +211,17 @@ def select_question_passages(
     if not terms:
         return []
     window = min(_WINDOW_CHARS, max_total_chars)
-    candidates = [candidate for page in pages for candidate in _page_candidates(page, terms, focus, phrases, window)]
+    scopes = {phrase for phrase in phrases if phrase.endswith(" scope")}
+    candidates = [candidate for page in pages for candidate in _page_candidates(page, terms, focus, phrases, scopes, window)]
+    if any(candidate.scope_rank > 0 for candidate in candidates):
+        # A page for a different explicit scope is not corroboration for the requested scope.
+        candidates = [candidate for candidate in candidates if candidate.scope_rank >= 0]
     selected: list[QuestionPassage] = []
     covered: set[str] = set()
     remaining = max_total_chars
     while candidates and len(selected) < max_passages:
         best = max(candidates, key=lambda candidate: (
-            candidate.has_answer_signal, candidate.relevance + 8 * len(candidate.facets - covered),
+            candidate.scope_rank, candidate.has_answer_signal, candidate.relevance + 8 * len(candidate.facets - covered),
             -candidate.page.priority_rank, -candidate.start,
         ))
         selected.append(QuestionPassage(best.page.source_id, best.start, best.end, best.page.text[best.start:best.end]))

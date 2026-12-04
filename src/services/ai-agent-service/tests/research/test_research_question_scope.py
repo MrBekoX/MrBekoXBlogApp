@@ -14,6 +14,7 @@ from agent_core.research.runner import run_deep_research
 from agent_core.web.fetch import HttpFetcher
 from agent_core.web.models import FetchedContent
 from agent_core.web.settings import WebToolSettings
+from agent_core.web.source_policy import official_documentation_urls
 from agent_core.web.tools import build_web_tools
 
 
@@ -30,7 +31,7 @@ PLAN_MODE_STATEMENT = (
 )
 PLAN_MODE_SIDE_CLAIM = "Claude Code Plan Mode, gözden geçirme notlarının bir oturumda saklanmasına yardımcı olur."
 SIDE_CLAIM_EVIDENCE = "In Plan Mode, the assistant stores review notes for the duration of a session."
-DOCS_URL = "https://code.claude.com/docs/en/common-workflows"
+DOCS_URL = "https://code.claude.com/docs/en/permissions"
 DOCS_EXCERPT = "In Plan Mode, the assistant explores the codebase and prepares an implementation plan without editing files."
 DOCS_OVERVIEW = "Claude Code offers an interactive terminal interface for software development workflows."
 DOCS_BACKGROUND = (
@@ -181,6 +182,8 @@ def test_unrelated_article_research_uses_only_web_evidence_that_answers_the_ques
             return response("Okunan kaynak sorunun yanıtını içermiyor.")
 
         async def complete(self, request, *, cancel):
+            if request.metadata["flow"] == "article_research":
+                return response(ANSWER)
             assert request.metadata["flow"] == "evidence_verification"
             assert "answers_question" in request.system
             payload = json.loads(request.prompt)
@@ -203,6 +206,9 @@ def test_unrelated_article_research_uses_only_web_evidence_that_answers_the_ques
                         "quote": "This sentence does not occur in the source excerpt."}]}
             if "answers_all_parts" in request.system:
                 verdict["answers_all_parts"] = answers_all_parts and not (discarded_extra and first_check)
+            if payload.get("required_parts"):
+                assert question == MULTI_PART_QUESTION
+                verdict["part_coverage"] = {"R1": [payload["segments"][0]["id"]], "R2": []}
             return response(json.dumps(verdict))
 
     monkeypatch.setattr(HttpFetcher, "fetch", fetch)
@@ -214,12 +220,13 @@ def test_unrelated_article_research_uses_only_web_evidence_that_answers_the_ques
     if supports_question:
         assert ANSWER in result.outcome.report
         assert [citation.url for citation in result.outcome.citations] == [DOCS_URL]
-        expected_segments = [[ANSWER, EXTRA], [ANSWER]] if discarded_extra else [[ANSWER]]
+        expected_segments = [[ANSWER, EXTRA], [ANSWER]] if discarded_extra else (
+            [[ANSWER], [ANSWER]] if question == MULTI_PART_QUESTION else [[ANSWER]])
         assert verification_segments == expected_segments
         assert verified_quotes == [DOCS_EXCERPT] * len(expected_segments)
         assert EXTRA not in result.outcome.report
         if not answers_all_parts:
-            assert question in result.outcome.unresolved_questions
+            assert any("kabuk komutlarına" in part for part in result.outcome.unresolved_questions)
     else:
         assert result.outcome.citations == []
         assert ANSWER not in result.outcome.report
@@ -284,13 +291,19 @@ def test_question_evidence_is_checked_independently_of_coexisting_article_claims
 
 @pytest.mark.parametrize("bind_article", [True, False], ids=["article-and-web", "web-only-is-partial"])
 def test_focused_article_comparison_checks_original_article_and_independent_web_bindings(monkeypatch, bind_article):
-    article_text = "Onion Architecture yaklaşımında Domain ve Application, Infrastructure ayrıntılarından bağımsızdır."
+    article_text = ("Onion Architecture yaklaşımında Domain ve Application, Infrastructure ayrıntılarından bağımsızdır "
+                    "ve bağımlılıklar içe yönelir. Repository arayüzü Application içinde, uygulaması Persistence "
+                    "katmanındadır; çalışma zamanında bağımlılık enjeksiyonuyla bağlanır.")
     article = snapshot(article_text).model_copy(update={"title": ".NET Onion Architecture uygulama kılavuzu"})
-    web_url = "https://learn.microsoft.com/en-us/dotnet/architecture/modern-web-apps-azure/common-web-application-architectures"
+    official_urls = official_documentation_urls(ONION_QUESTION)
+    web_url = official_urls[0]
     web_excerpt = ("Infrastructure implements the repository interfaces declared in the Application layer. "
                    "Dependency injection connects those implementations at runtime.")
-    article_answer = "Makaleye göre Domain ve Application katmanları Infrastructure ayrıntılarından bağımsızdır."
-    web_answer = "Rehbere göre repository arayüzleri Application katmanında ve uygulamaları Infrastructure katmanındadır."
+    article_answer = ("Makaleye göre bağımlılıklar içe yönelir ve repository arayüzü Application içinde, "
+                      "uygulaması Persistence katmanında yer alıp bağımlılık enjeksiyonuyla bağlanır.")
+    web_answer = ("Rehbere göre repository arayüzleri Application katmanında ve uygulamaları Infrastructure "
+                  "katmanındadır; çalışma zamanında DI ile bağlanır.")
+    draft = f"{article_answer} {web_answer}" if bind_article else web_answer
     context = ExecutionContext(run_id="article-web-comparison", conversation_id="research", question=ONION_QUESTION,
         language="tr", article_id=article.article_id, article_revision=article.article_revision,
         article_content_hash=article.content_hash, article_snapshot=article,
@@ -302,7 +315,7 @@ def test_focused_article_comparison_checks_original_article_and_independent_web_
             return [WebSearchResult(url=web_url, title="Architecture documentation", retrieved_at=article.fetched_at)]
 
     async def fetch(self, url, *, cancel, deadline):
-        assert url == web_url
+        assert url in official_urls
         return FetchedContent(requested_url=url, final_url=url, status_code=200, content_type="text/plain",
             body=web_excerpt.encode(), fetched_at=article.fetched_at)
 
@@ -314,12 +327,16 @@ def test_focused_article_comparison_checks_original_article_and_independent_web_
         async def stream_complete(self, request, *, cancel, on_delta):
             assert f"ARTICLE: {article_text}" in request.prompt
             assert web_excerpt in request.prompt
-            return response(f"{article_answer} {web_answer}" if bind_article else web_answer)
+            return response(draft)
 
         async def complete(self, request, *, cancel):
+            if request.metadata["flow"] == "article_research":
+                return response(draft)
             assert request.metadata["flow"] == "evidence_verification"
             payload = json.loads(request.prompt)
-            [article_source] = [source for source in payload["sources"] if source["role"] == "article_claim"]
+            article_sources = [source for source in payload["sources"] if source["role"] == "article_claim"]
+            assert all(source["text"] in article_text and source["urls"] == [] for source in article_sources)
+            article_source = next(source for source in article_sources if source["text"] == article_text)
             [web_source] = [source for source in payload["sources"] if web_url in source["urls"]]
             assert article_source["text"] == article_text and article_source["urls"] == []
             verdicts = []
@@ -330,7 +347,10 @@ def test_focused_article_comparison_checks_original_article_and_independent_web_
                 verdicts.append({"id": item["id"], "supported": True, "answers_question": True,
                     "evidence": [{"source": source["id"], "quote": quote}]})
             # Even an overconfident verifier cannot mark an article comparison complete without an article binding.
-            return response(json.dumps({"answers_all_parts": True, "segments": verdicts}))
+            web_id = verdicts[-1]["id"]
+            article_ids = [verdicts[0]["id"]] if bind_article else [web_id]
+            return response(json.dumps({"answers_all_parts": True, "segments": verdicts,
+                "part_coverage": {"R1": article_ids, "R2": article_ids, "R3": [web_id]}}))
 
     monkeypatch.setattr(HttpFetcher, "fetch", fetch)
     result = asyncio.run(run_deep_research(context, None, model=Model(),
@@ -340,3 +360,114 @@ def test_focused_article_comparison_checks_original_article_and_independent_web_
     assert (article_answer in result.outcome.report) is bind_article
     assert web_answer in result.outcome.report
     assert [citation.url for citation in result.outcome.citations] == [web_url]
+
+
+@pytest.mark.parametrize(("repair_succeeds", "malformed_proof"), [(True, False), (False, False), (True, True)])
+def test_wrong_or_missing_mcp_project_filename_requires_a_grounded_repair(monkeypatch, repair_succeeds, malformed_proof):
+    question = ("Claude Code’da proje kapsamındaki MCP sunucusu ayarı ekip arkadaşlarıyla nasıl paylaşılır? "
+                "Resmî Claude Code belgelerine dayanarak açıkla.")
+    [url] = official_documentation_urls(question)
+    quote = "Commit the .mcp.json file in the project root to version control to share the MCP setup with your team."
+    wrong = "Proje kökündeki `.claude/settings.json` dosyasını Git deposuna ekleyerek ekiple paylaşın."
+    right = "Proje kökündeki `.mcp.json` dosyasını Git deposuna ekleyerek ekiple paylaşın."
+    article = snapshot(MODS_BODY)
+    context = ExecutionContext(run_id="mcp-required-file", conversation_id="research", question=question,
+        language="tr", article_id=article.article_id, article_revision=article.article_revision,
+        article_content_hash=article.content_hash, article_snapshot=article,
+        budget_profile=BudgetProfile(name="test", max_web_search_calls=2, max_tool_calls=12,
+            max_model_calls=8, max_total_tokens=16000, max_duration_seconds=30))
+    repairs = []
+
+    def response(text):
+        return ModelResponse(text=text, usage=ModelUsage(prompt_tokens=100, completion_tokens=35),
+                             finished_at=article.fetched_at)
+
+    class Search:
+        async def search(self, query, *, max_results, cancel):
+            return [WebSearchResult(url=url, title="MCP documentation", retrieved_at=article.fetched_at)]
+
+    async def fetch(self, requested, *, cancel, deadline):
+        assert requested == url
+        return FetchedContent(requested_url=url, final_url=url, status_code=200, content_type="text/plain",
+                              body=quote.encode(), fetched_at=article.fetched_at)
+
+    class Model:
+        async def stream_complete(self, request, *, cancel, on_delta):
+            assert "REQUIRED POINTS" in request.prompt
+            return response(wrong)
+
+        async def complete(self, request, *, cancel):
+            if request.metadata["flow"] == "article_research":
+                repairs.append(request)
+                return response(right if repair_succeeds else "Dosyayı Git deposuna ekleyip ekiple paylaşın.")
+            payload = json.loads(request.prompt)
+            [segment] = payload["segments"]
+            [source] = payload["sources"]
+            segment_id = segment["id"]
+            if malformed_proof and not repairs:
+                return response('{"segments":[]}')
+            return response(json.dumps({"answers_all_parts": True,
+                "segments": [{"id": segment_id, "supported": True, "answers_question": True,
+                              "evidence": [{"source": source["id"], "quote": quote}]}],
+                "part_coverage": {"R1": [segment_id], "R2": [segment_id]}}))
+
+    monkeypatch.setattr(HttpFetcher, "fetch", fetch)
+    result = asyncio.run(run_deep_research(context, None, model=Model(),
+        web_tools=lambda guard: build_web_tools(guard, WebToolSettings(), search_provider=Search())))
+
+    assert len(repairs) == 1
+    assert wrong not in result.outcome.report
+    assert result.outcome.status is (RunStatus.COMPLETED if repair_succeeds else RunStatus.PARTIAL)
+    if repair_succeeds:
+        assert right in result.outcome.report
+        assert [citation.url for citation in result.outcome.citations] == [url]
+    else:
+        assert any(".mcp.json" in part for part in result.outcome.unresolved_questions)
+
+
+@pytest.mark.parametrize("qualifying_evidence", [False, True])
+def test_conditional_study_question_can_complete_only_with_a_scoped_evidence_gap(monkeypatch, qualifying_evidence):
+    question = ("Claude Code Mods’un ekip üretkenliğini yüzde kaç artırdığı bağımsız kontrollü çalışmayla doğrulanabilir mi? "
+                "Doğrulama yapılamıyorsa bunu açıkça belirt.")
+    url = "https://study.example.org/controlled-productivity"
+    quote = "This independent controlled study measured team productivity without testing Claude Code Mods."
+    article = snapshot(MODS_BODY)
+    context = ExecutionContext(run_id="study-gap", conversation_id="research", question=question, language="tr",
+        article_id=article.article_id, article_revision=article.article_revision, article_content_hash=article.content_hash,
+        article_snapshot=article, budget_profile=BudgetProfile(name="test", max_web_search_calls=2, max_tool_calls=12,
+            max_model_calls=8, max_total_tokens=16000, max_duration_seconds=30))
+
+    def response(text):
+        return ModelResponse(text=text, usage=ModelUsage(prompt_tokens=100, completion_tokens=35),
+                             finished_at=article.fetched_at)
+
+    class Search:
+        async def search(self, query, *, max_results, cancel):
+            return [WebSearchResult(url=url, title="Independent study", retrieved_at=article.fetched_at)]
+
+    async def fetch(self, requested, *, cancel, deadline):
+        return FetchedContent(requested_url=requested, final_url=requested, status_code=200, content_type="text/plain",
+                              body=quote.encode(), fetched_at=article.fetched_at)
+
+    class Model:
+        async def stream_complete(self, request, *, cancel, on_delta):
+            return response("Claude Code Mods üretkenliği yüzde 88 artırır.")
+
+        async def complete(self, request, *, cancel):
+            if request.metadata["flow"] == "research_evidence_availability":
+                assert quote in json.loads(request.prompt)["excerpts"]
+                return response(json.dumps({"qualifying_evidence": qualifying_evidence}))
+            [segment] = json.loads(request.prompt)["segments"]
+            return response(json.dumps({"answers_all_parts": False, "segments": [{"id": segment["id"],
+                "supported": False, "answers_question": False, "evidence": []}]}))
+
+    monkeypatch.setattr(HttpFetcher, "fetch", fetch)
+    result = asyncio.run(run_deep_research(context, None, model=Model(),
+        web_tools=lambda guard: build_web_tools(guard, WebToolSettings(), search_provider=Search())))
+
+    assert result.outcome.status is (RunStatus.PARTIAL if qualifying_evidence else RunStatus.COMPLETED)
+    assert "yüzde 88" not in result.outcome.report
+    assert not result.outcome.citations
+    if not qualifying_evidence:
+        assert "seçilen kaynak bölümlerinde istenen birincil kanıtı doğrulayamadım" in result.outcome.report
+        assert not result.outcome.unresolved_questions

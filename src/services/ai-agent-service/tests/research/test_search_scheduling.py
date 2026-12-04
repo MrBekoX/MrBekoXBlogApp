@@ -205,3 +205,42 @@ def test_gather_reads_bounded_fallback_results_through_the_existing_budgeted_rea
         assert any(error.code == AgentErrorCode.PROVIDER_ERROR.value for error in gathered["errors"])
 
     asyncio.run(scenario())
+
+
+def test_official_locator_can_supply_an_omitted_topic_and_filter_the_final_source(monkeypatch):
+    question = "How does Claude Code share a project-scoped MCP server? Use official Claude Code documentation."
+    mcp = "https://code.claude.com/docs/en/mcp"
+    settings = "https://code.claude.com/docs/en/settings"
+    api_docs = "https://platform.claude.com/docs/en/agents-and-tools/mcp-connector"
+    mirror = "https://docs.example.org/reference"
+    deps = make_deps(searches=1)
+    deps.context = deps.context.model_copy(update={"question": question})
+    fetched: list[str] = []
+
+    class Search:
+        async def search(self, query, *, max_results, cancel):
+            return [WebSearchResult(url=url, title="Search result", retrieved_at=NOW) for url in (api_docs, settings)]
+
+    async def fetch(self, url, *, cancel, deadline):
+        fetched.append(url)
+        text = (b"Place the project-scoped MCP configuration in .mcp.json and share it with your team."
+                if url == mcp else b"This mirror describes a general configuration file.")
+        return FetchedContent(requested_url=url, final_url=mirror if url == settings else url,
+            status_code=200, content_type="text/plain", body=text, fetched_at=NOW)
+
+    monkeypatch.setattr(HttpFetcher, "fetch", fetch)
+    deps.tools = build_web_tools(deps.guard, WebToolSettings(), search_provider=Search())
+
+    async def scenario():
+        gathered = await make_gather_worker(deps)({"query": question, "round": 1, "purpose": "sub_question",
+            "ref_id": "sq:0", "sub_question": question})
+
+        assert fetched == [mcp, settings]
+        [source] = gathered["sources"]
+        assert source.final_url == mcp and source.full_page_read
+        assert ".mcp.json" in deps.tasks.artifacts.get(deps.context.run_id, source.artifact_id)
+        usage = await deps.guard.usage()
+        assert usage.committed[BudgetKind.WEB_SEARCH_CALL] == 1
+        assert usage.committed[BudgetKind.SOURCE_PAGE_READ] == 2
+
+    asyncio.run(scenario())

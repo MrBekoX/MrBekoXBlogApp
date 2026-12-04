@@ -134,6 +134,167 @@ def test_strict_completeness_ignores_only_rejected_non_answer_segments(answer_be
     assert result.answers_all_parts is (not answer_bearing)
 
 
+@pytest.mark.parametrize(("literal", "expected"), [
+    (".mcp.json", True),
+    ("`.mcp.json`", True),
+    (".claude/settings.json", False),
+    ("`.claude/.mcp.json`", False),
+    (".mcp.json.sample", False),
+    ("`./settings/shared`", True),
+    ("`./settings/private`", False),
+])
+def test_filenames_and_paths_must_match_the_bound_literal_quote(literal, expected):
+    quote = "Use .mcp.json and ./settings/shared for the public project example."
+    unrelated = " The separate personal example uses .claude/settings.json and ./settings/private."
+    answer = f"Use {literal} for the public project example."
+    raw = verdict(answer, quote, supported=True)
+    raw["answers_all_parts"] = True
+    proof = _parse_verdict(json.dumps(raw), split_answer(answer), [GroundingEvidence("S1", quote + unrelated)],
+                           require_complete_answer=True)
+    assert bool(proof.answer) is expected
+
+
+def test_a_link_destination_is_not_a_filename_assertion():
+    quote = "Review the official example before adding a project configuration."
+    url = "https://docs.example.org/sample.json"
+    answer = f"Review [the official example]({url}) before adding a project configuration."
+    raw = verdict(answer, quote, supported=True)
+    raw["answers_all_parts"] = True
+    result = _parse_verdict(json.dumps(raw), split_answer(answer), [GroundingEvidence("S1", quote, urls=(url,))],
+                            require_complete_answer=True)
+    assert result.answer == answer
+
+
+def test_inline_relative_directory_can_bind_plain_source_text():
+    quote = "The source implementation lives under src/core for the shared component."
+    answer = "Use `src/core` for the implementation."
+    raw = verdict(answer, quote, supported=True)
+    raw["answers_all_parts"] = True
+    result = _parse_verdict(json.dumps(raw), split_answer(answer), [GroundingEvidence("S1", quote)],
+                            require_complete_answer=True)
+    assert result.answer == answer
+
+
+def test_question_answerability_without_required_completeness_preserves_filename_paraphrases():
+    quote = "The simplified view loads .claude/settings.json for its display configuration."
+    answer = "The simplified view uses settings.json."
+    raw = verdict(answer, quote, supported=True)
+    raw["segments"][0]["answers_question"] = True
+    result = _parse_verdict(json.dumps(raw), split_answer(answer), [GroundingEvidence("S1", quote)],
+                            require_question_answer=True)
+    assert result.answer == answer
+
+
+@pytest.mark.parametrize("answer", [
+    "İncelenen kaynaklarda bağımsız bir çalışma bulunamadı.",
+    "Taranan kaynaklarda bildirilen örneklem sayısı doğrulanamadı.",
+    "No controlled study was found in the sources we reviewed.",
+    "We could not verify the sample size in the sources reviewed.",
+    "The reviewed sources do not contain a sample size.",
+])
+def test_unverified_search_absence_cannot_be_inferred_from_an_unrelated_quote(answer):
+    quote = "Project-scoped MCP servers are shared by committing the configuration."
+    data = verdict(answer, quote, supported=True)
+    data["segments"][0]["answers_question"] = True
+    result = _parse_verdict(json.dumps(data), split_answer(answer), [GroundingEvidence("S1", quote)],
+                            require_question_answer=True)
+    assert result.answer == "" and result.rejected == ["A1"]
+
+
+@pytest.mark.parametrize(("second_answers", "second_filename", "second_covered", "complete"), [
+    (True, ".mcp.json", True, True),
+    (False, ".mcp.json", True, False),
+    (True, ".claude/settings.json", True, False),
+    (True, ".mcp.json", False, False),
+])
+def test_required_parts_retain_only_locally_verifiable_answer_bearing_claims(
+    second_answers, second_filename, second_covered, complete,
+):
+    first = "Commit the shared configuration so teammates receive it."
+    second = f"Put project-scoped MCP settings in {second_filename}."
+    quote = "Put project-scoped MCP settings in .mcp.json."
+    raw = {"answers_all_parts": True, "segments": [
+        {"id": "A1", "supported": True, "answers_question": True, "evidence": [{"source": "S1", "quote": first}]},
+        {"id": "A2", "supported": True, "answers_question": second_answers,
+         "evidence": [{"source": "S2", "quote": quote}]},
+    ], "part_coverage": {"R1": ["A1"], "R2": ["A2"] if second_covered else []}}
+    proof = _parse_verdict(json.dumps(raw), split_answer(f"{first} {second}"),
+        [GroundingEvidence("S1", first), GroundingEvidence("S2", quote)],
+        required_parts=("How is it shared?", "What is the project settings file?"))
+    assert proof.answers_all_parts is complete
+    assert list(proof.part_claims) == ["R1", "R2"]
+    assert [claim.text for claim in proof.part_claims["R1"]] == [first]
+    assert [claim.text for claim in proof.part_claims["R2"]] == ([second] if complete else [])
+    assert first in proof.answer
+
+
+@pytest.mark.parametrize("coverage", [None, {}, {"R2": ["A1"]}, {"R1": "A1"},
+                                       {"R1": ["A99"]}, {"R1": ["A1", "A1"]}, {"R1": [False]}])
+def test_required_parts_reject_missing_or_malformed_verifier_coverage(coverage):
+    answer = "Project setup stores the file in the repository."
+    raw = verdict(answer, answer, supported=True)
+    raw["segments"][0]["answers_question"] = True
+    raw["answers_all_parts"] = True
+    if coverage is not None:
+        raw["part_coverage"] = coverage
+    with pytest.raises(PortError) as failure:
+        _parse_verdict(json.dumps(raw), split_answer(answer), [GroundingEvidence("S1", answer)],
+                        required_parts=("Where is the file stored?",))
+    assert failure.value.code is AgentErrorCode.VALIDATION_ERROR
+
+
+def test_required_parts_reject_duplicate_json_keys_inside_part_coverage():
+    answer = "The configuration is stored in the project root."
+    data = verdict(answer, answer, supported=True)
+    data["segments"][0]["answers_question"] = True
+    data["answers_all_parts"] = True
+    data["part_coverage"] = {"R1": ["A1"]}
+    raw = json.dumps(data).replace('"R1": ["A1"]', '"R1": [], "R1": ["A1"]')
+    with pytest.raises(PortError) as failure:
+        _parse_verdict(raw, split_answer(answer), [GroundingEvidence("S1", answer)],
+                        required_parts=("Where is the configuration?",))
+    assert failure.value.code is AgentErrorCode.VALIDATION_ERROR
+
+
+def test_required_part_can_retain_a_valid_binding_when_another_binding_is_rejected():
+    first = "The project uses .mcp.json at its root."
+    second = "The same file is named .claude/settings.json."
+    answer = f"{first} {second}"
+    raw = verdict(answer, first, supported=True)
+    for segment in raw["segments"]:
+        segment["answers_question"] = True
+    raw["answers_all_parts"] = True
+    raw["part_coverage"] = {"R1": ["A1", "A2"]}
+    proof = _parse_verdict(json.dumps(raw), split_answer(answer), [GroundingEvidence("S1", first)],
+                           required_parts=("What is the project configuration file?",))
+    assert proof.answer == first and proof.rejected == ["A2"]
+    assert proof.answers_all_parts and [claim.text for claim in proof.part_claims["R1"]] == [first]
+
+
+def test_required_parts_verifier_receives_server_numbered_parts_and_keeps_model_completeness():
+    answer = "The project uses .mcp.json at its root."
+    parts = ("Where is the project configuration?",)
+
+    class Model:
+        async def complete(self, request, *, cancel):
+            assert json.loads(request.prompt)["required_parts"] == [{"id": "R1", "text": parts[0]}]
+            assert '"part_coverage"' in request.system
+            return response(json.dumps({"answers_all_parts": False, "segments": [{"id": "A1", "supported": True,
+                "answers_question": True, "evidence": [{"source": "S1", "quote": answer}]}],
+                "part_coverage": {"R1": ["A1"]}}))
+
+    async def check():
+        policy = BudgetPolicy(max_total_tokens=16000)
+        guard = BudgetGuard(PolicyBudgetStore(policy), policy, "part-verification")
+        return await verify_answer(answer=answer, question=parts[0], evidence=[GroundingEvidence("S1", answer)],
+                                   model=Model(), guard=guard, action_id="verify", required_parts=parts)
+
+    proof = asyncio.run(check())
+    assert proof.answer == answer
+    assert proof.part_claims["R1"][0].text == answer
+    assert not proof.answers_all_parts
+
+
 def test_profile_answer_cannot_hide_an_unrelated_sentence_behind_a_valid_claim():
     text = "Avery writes software and maintains public repositories."
     chunk = ProfileChunk(source_id="test-source", section_id="intro", chunk_index=0, text=text,

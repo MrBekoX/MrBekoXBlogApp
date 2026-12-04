@@ -16,6 +16,7 @@
 
 import { apiClient } from '@/lib/api';
 import { getErrorMessage } from '@/lib/api';
+import { useAuthStore } from '@/stores/auth-store';
 import type {
   AgentFeedbackResult,
   AgentMessageRequest,
@@ -47,6 +48,21 @@ function runPath(runId: string): string {
   return `${BASE}/runs/${encodeURIComponent(runId)}`;
 }
 
+async function postForCurrentOwner<T>(url: string, body: unknown) {
+  const ownerId = useAuthStore.getState().user?.id;
+  const controller = new AbortController();
+  // The store notifies synchronously, before React commits an auth remount.
+  // Axios must carry this signal through auth and CSRF retries.
+  const unsubscribe = useAuthStore.subscribe(({ user }) => {
+    if (user?.id !== ownerId) controller.abort();
+  });
+  try {
+    return await apiClient.post<ApiResponse<T>>(url, body, { signal: controller.signal });
+  } finally {
+    unsubscribe();
+  }
+}
+
 /** Who am I sınırı: /research who_am_i ile çağrılamaz (backend de 400 döner). */
 export class AgentTopicNotAllowedError extends Error {
   constructor() {
@@ -58,7 +74,7 @@ export class AgentTopicNotAllowedError extends Error {
 export const agentApi = {
   /** Soru kabulü; 202 Accepted döner (202 axios tarafından başarı sayılır). */
   sendMessage: async (request: AgentMessageRequest): Promise<AgentRunAccepted> => {
-    const response = await apiClient.post<ApiResponse<AgentRunAccepted>>(
+    const response = await postForCurrentOwner<AgentRunAccepted>(
       `${BASE}/messages`,
       request,
     );
@@ -74,7 +90,7 @@ export const agentApi = {
     if (request.conversationTopic === 'who_am_i') {
       throw new AgentTopicNotAllowedError();
     }
-    const response = await apiClient.post<ApiResponse<AgentRunAccepted>>(
+    const response = await postForCurrentOwner<AgentRunAccepted>(
       `${BASE}/research`,
       request,
     );
@@ -108,7 +124,7 @@ export const agentApi = {
 
   /** İptal TALEBİ: "requested" terminal değildir; terminal cancelled olayı gelir. */
   cancelRun: async (runId: string, reason?: string): Promise<AgentRunCancel> => {
-    const response = await apiClient.post<ApiResponse<AgentRunCancel>>(
+    const response = await postForCurrentOwner<AgentRunCancel>(
       `${runPath(runId)}/cancel`,
       reason ? { reason } : {},
     );
@@ -123,7 +139,7 @@ export const agentApi = {
     runId: string,
     versions: { expectedInputVersion?: number; expectedProposalVersion?: number },
   ): Promise<AgentRunResume> => {
-    const response = await apiClient.post<ApiResponse<AgentRunResume>>(
+    const response = await postForCurrentOwner<AgentRunResume>(
       `${runPath(runId)}/resume`,
       versions,
     );
@@ -140,7 +156,7 @@ export const agentApi = {
     feedbackKey: string,
     comment?: string,
   ): Promise<AgentFeedbackResult> => {
-    const response = await apiClient.post<ApiResponse<AgentFeedbackResult>>(
+    const response = await postForCurrentOwner<AgentFeedbackResult>(
       `${BASE}/feedback`,
       { runId, rating, comment, feedbackKey },
     );

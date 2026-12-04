@@ -74,11 +74,7 @@ public sealed class CancelAgentRunCommandHandler(
 
         if (run.Status.IsTerminal())
         {
-            logger.LogInformation(
-                "[AgentCancel] run {RunId} zaten terminal ({Status}); iptal isteği kaydedilmez",
-                run.Id, run.Status);
-            return Result<AgentRunCancelDto>.Success(new AgentRunCancelDto(
-                run.Id, "already_terminal", requestedAt));
+            return AlreadyTerminal(run, requestedAt);
         }
 
         var reason = request.Reason?.Trim();
@@ -94,6 +90,23 @@ public sealed class CancelAgentRunCommandHandler(
             return await unitOfWork.ExecuteResilientAsync(async ct =>
             {
                 await using var transaction = await unitOfWork.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
+
+                // Serialize cancellation with terminal projection and another cancel for the same run.
+                var lockedRun = await dbContext.AgentRuns
+                    .FromSql($"SELECT * FROM agent_runs WHERE \"Id\" = {request.RunId} FOR UPDATE")
+                    .AsNoTracking().FirstOrDefaultAsync(ct);
+                if (lockedRun is null)
+                {
+                    return Result<AgentRunCancelDto>.Failure(Error.NotFound("Agent işi bulunamadı."));
+                }
+                if (!string.Equals(lockedRun.OwnerKey, ownerKey, StringComparison.Ordinal))
+                {
+                    return Result<AgentRunCancelDto>.Failure(Error.Forbidden("Bu agent işi başka bir oturuma ait."));
+                }
+                if (lockedRun.Status.IsTerminal())
+                {
+                    return AlreadyTerminal(lockedRun, requestedAt);
+                }
 
                 var openCancelExists = await dbContext.OutboxMessages
                     .AsNoTracking()
@@ -116,10 +129,10 @@ public sealed class CancelAgentRunCommandHandler(
                     ? callerCorrelationId.ToString("D")
                     : Guid.NewGuid().ToString("D");
                 // K4: kontrol komutu run'ın kabulde kararlaşan wire sürümünü korur (v1 run → v1 kuyruğu).
-                var wireVersion = AgentRunWireContext.Parse(run.ContextSnapshotJson).WireVersion;
+                var wireVersion = AgentRunWireContext.Parse(lockedRun.ContextSnapshotJson).WireVersion;
                 var (envelopeJson, messageId) = AgentControlEnvelopeComposer.ComposeCancellationRequested(
                     request.RunId,
-                    run.ConversationId,
+                    lockedRun.ConversationId,
                     correlationId,
                     requestedAt,
                     producer: messagingOptions.Value.ProducerName,
@@ -165,5 +178,13 @@ public sealed class CancelAgentRunCommandHandler(
             return Result<AgentRunCancelDto>.Failure(Error.Conflict(
                 "İptal isteği kaydedilemedi; isteği tekrarlayın."));
         }
+    }
+
+    private Result<AgentRunCancelDto> AlreadyTerminal(AgentRun run, DateTimeOffset requestedAt)
+    {
+        logger.LogInformation(
+            "[AgentCancel] run {RunId} zaten terminal ({Status}); iptal isteği kaydedilmez",
+            run.Id, run.Status);
+        return Result<AgentRunCancelDto>.Success(new AgentRunCancelDto(run.Id, "already_terminal", requestedAt));
     }
 }

@@ -85,6 +85,31 @@ def test_deterministic_gates_reject_invalid_numbers_and_links_even_if_judge_says
     assert result.answer == "" and result.rejected
 
 
+@pytest.mark.parametrize(("answer", "answer_language", "source", "source_language", "supported"), [
+    ("Use 100–1,000 items.", "en-US", "Use 100 to 1000 items.", "en", True),
+    ("Use 1,000 to 100 items.", "en", "Use 100 to 1000 items.", "en", False),
+    ("Use 1,000 items.", "en", "Use 1 item.", "en", False),
+    ("Use 0,025 items.", "en", "Use 25 items.", "en", False),
+    ("The maximum is 10,000.5.", "en", "Üst sınır 10.000,5'tir.", "tr-TR", True),
+    ("Üst sınır 1.000.", "tr", "The maximum is 1.000.", "en", False),
+], ids=["grouped-range", "reversed-range", "multiplied-by-1000", "leading-zero", "bilingual-decimal", "ambiguous-separators"])
+def test_locale_grouping_preserves_number_values_and_order(answer, answer_language, source, source_language, supported):
+    result = _parse_verdict(json.dumps(verdict(answer, source, supported=True)), split_answer(answer),
+        [GroundingEvidence("S1", source, language=source_language)], answer_language=answer_language)
+    assert bool(result.answer) is supported
+
+
+@pytest.mark.parametrize("flag", [None, "false", 0])
+def test_qa_verifier_requires_an_explicit_boolean_answerability(flag):
+    answer = "Use 100 items."
+    raw = verdict(answer, answer, supported=True)
+    if flag is not None:
+        raw["segments"][0]["answers_question"] = flag
+    with pytest.raises(PortError):
+        _parse_verdict(json.dumps(raw), split_answer(answer), [GroundingEvidence("S1", answer)],
+            require_question_answer=True)
+
+
 def test_profile_answer_cannot_hide_an_unrelated_sentence_behind_a_valid_claim():
     text = "Avery writes software and maintains public repositories."
     chunk = ProfileChunk(source_id="test-source", section_id="intro", chunk_index=0, text=text,
@@ -150,12 +175,84 @@ def test_actual_qa_graph_accepts_cross_language_evidence_without_literal_questio
             return response(case["answer"])
         async def complete(self, request, *, cancel):
             assert not any(event.kind is ProgressKind.GENERATION_DELTA for event in published)
-            return response(json.dumps(verdict(case["answer"], case["source"], supported=True)))
+            bindings = verdict(case["answer"], case["source"], supported=True)
+            for item in bindings["segments"]:
+                item["answers_question"] = True
+            return response(json.dumps(bindings))
 
     result = asyncio.run(run_article_qa(context, None, model=Model(), retriever=Retriever(), progress=Progress()))
     assert case["answer"] in result.outcome.answer
     assert len(result.outcome.citations) == 1 and result.outcome.usage.total_tokens == 300
     assert any(event.kind is ProgressKind.GENERATION_DELTA for event in published)
+
+
+@pytest.mark.parametrize(("question", "source", "draft", "answering_segments", "expected_citations"), [
+    ("What is the recommended queue range?", "The recommended queue size range is 100 to 1000.",
+     "The recommended queue size range is 100–1,000.", {"A1"}, 1),
+    ("Which medical license does Avery hold?", "Avery writes software and maintains public repositories.",
+     "The provided context does not state which medical license Avery holds. "
+     "It only says that Avery writes software and maintains public repositories.", set(), 0),
+    ("What is the recommended queue range?", "The recommended queue size range is 100 to 1000. "
+     "The queue is initialized during startup.", "The recommended queue size range is 100 to 4000. "
+     "The queue is initialized during startup.", {"A1"}, 0),
+    ("Where can I read the setup guide?", "Read the setup guide at https://example.com/setup. "
+     "The guide covers local queues and cache settings.", "Read the setup guide at https://invalid.example/setup. "
+     "The guide covers local queues and cache settings.", {"A1"}, 0),
+    ("What are the production database credentials?", "The recommended queue size range is 100 to 1000.",
+     "The provided context does not contain production database credentials.", {"A1"}, 0),
+    ("Veritabanı kimlik bilgileri nelerdir?", "Kuyruk sınırı başlatma sırasında ayarlanır.",
+     "Verilen bağlamda veritabanı kimlik bilgileri bulunmuyor.", {"A1"}, 0),
+    ("Do archived logs contain credentials?", "The archived logs do not contain production database credentials.",
+     "The archived logs do not contain production database credentials.", {"A1"}, 1),
+    ("Arşiv günlüklerinde kimlik bilgisi var mı?", "Arşiv günlüklerinde parola bulunmuyor.",
+     "Arşiv günlüklerinde parola bulunmuyor.", {"A1"}, 1),
+], ids=["localized-range", "irrelevant-supported-context", "rejected-answer-number", "rejected-answer-url",
+        "english-source-insufficiency", "turkish-source-insufficiency", "english-negative-fact", "turkish-negative-fact"])
+def test_actual_qa_graph_publishes_only_source_supported_answers(
+    question, source, draft, answering_segments, expected_citations,
+):
+    snapshot = ArticleSnapshot(article_id="article-qa", article_revision=1, slug="test", title="Test article",
+        content=source, content_hash=compute_content_hash(source), fetched_at=NOW, language="en")
+    record = IndexedChunk(chunk=ArticleChunk(article_id=snapshot.article_id, article_revision=1, chunk_index=0,
+        content=source, char_start=0, char_end=len(source)), content_hash=snapshot.content_hash,
+        heading_path=[snapshot.title], anchor="test", language="en")
+    context = ExecutionContext(run_id="direct-answer", conversation_id="conversation", question=question,
+        language="en", article_id=snapshot.article_id, article_revision=1, article_content_hash=snapshot.content_hash,
+        article_snapshot=snapshot, budget_profile=BudgetProfile(name="test", max_model_calls=2,
+            max_total_tokens=16000, max_tool_calls=4, max_duration_seconds=30))
+    published = []
+
+    class Progress:
+        async def publish(self, event): published.append(event)
+
+    class Retriever:
+        async def ensure_indexed(self, *args, **kwargs): return IndexResult(snapshot.article_id, 1, 1, False)
+        async def retrieve(self, *args, **kwargs): return [record]
+
+    class Model:
+        async def stream_complete(self, request, *, cancel, on_delta):
+            await on_delta(draft)
+            return response(draft)
+
+        async def complete(self, request, *, cancel):
+            bindings = verdict(draft, source, supported=True)
+            if not answering_segments:
+                # The actual verifier discarded the abstention but accepted the exact background quote.
+                bindings["segments"][0] = {"id": "A1", "supported": False, "evidence": []}
+            for item in bindings["segments"]:
+                item["answers_question"] = item["id"] in answering_segments
+            return response(json.dumps(bindings))
+
+    result = asyncio.run(run_article_qa(context, None, model=Model(), retriever=Retriever(), progress=Progress()))
+    assert result.outcome.status.value == "completed"
+    assert result.outcome.usage.total_tokens == 300
+    if expected_citations:
+        assert draft in result.outcome.answer
+        assert len(result.outcome.citations) == expected_citations
+    else:
+        assert "could not verify" in result.outcome.answer
+        assert result.outcome.citations == []
+        assert not any(split_answer(draft)[-1].text in event.message for event in published)
 
 
 def test_literal_fast_filter_does_not_authorize_reversed_subjects():

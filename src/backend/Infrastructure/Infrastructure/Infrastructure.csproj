@@ -19,12 +19,9 @@
     <!-- Override the EF design-time tooling dependency affected by CVE-2026-84008/70162. -->
     <PackageReference Include="System.Security.Cryptography.Pkcs" Version="9.0.21" PrivateAssets="all" />
 
-    <!-- HtmlSanitizer carries the patched AngleSharp dependency.
-         ImageSharp 3.2.0 and 4.x introduce license enforcement; keep the existing
-         version until a licensed upgrade or behavior-preserving replacement is
-         selected. The remaining ImageSharp NuGet advisories are not suppressed. -->
+    <!-- HtmlSanitizer carries the patched AngleSharp dependency. -->
     <PackageReference Include="HtmlSanitizer" Version="9.2.1039" />
-    <PackageReference Include="SixLabors.ImageSharp" Version="3.1.12" />
+    <PackageReference Include="Magick.NET-Q16-AnyCPU" Version="15.1.1" />
   </ItemGroup>
 
   <PropertyGroup>

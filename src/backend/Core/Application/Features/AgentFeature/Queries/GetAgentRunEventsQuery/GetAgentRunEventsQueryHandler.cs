@@ -115,14 +115,14 @@ public sealed class GetAgentRunEventsQueryHandler(
         // Replay can contain the full generated answer in progress bodies. Apply
         // the same current-source policy as terminal GET, including active runs.
         var presentation = await presentationGuard.CheckAsync(
-            new AgentRunResultContext(run.Id, run.ArticleId, run.ResultJson, run.ContextSnapshotJson), cancellationToken);
+            new AgentRunResultContext(run.Id, run.ArticleId, run.ResultJson, run.ContextSnapshotJson, run.ArticleContentHash), cancellationToken);
         var stable = await AgentTerminalRecoveryPolicy.StabilizeExpiredAsync(dbContext.AgentRuns, run, settings, cancellationToken);
         if (!ReferenceEquals(stable, run))
         {
             run = stable;
             rows = await replayQuery.ToListAsync(cancellationToken);
             presentation = await presentationGuard.CheckAsync(
-                new AgentRunResultContext(run.Id, run.ArticleId, run.ResultJson, run.ContextSnapshotJson), cancellationToken);
+                new AgentRunResultContext(run.Id, run.ArticleId, run.ResultJson, run.ContextSnapshotJson, run.ArticleContentHash), cancellationToken);
         }
         var suppressDeltaBodies = ShouldSuppressDeltaBodies(run.ContextSnapshotJson, run.SourceScope);
         var events = rows.Select(row => MapToEventDto(row, suppressDeltaBodies, !presentation.IsPresentable)).ToList();

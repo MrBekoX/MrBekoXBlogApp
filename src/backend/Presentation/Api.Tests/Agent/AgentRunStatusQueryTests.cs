@@ -55,6 +55,7 @@ public class AgentRunStatusQueryTests : IAsyncLifetime
             Title = "B10 makale",
             Slug = $"b10-makale-{Guid.NewGuid():N}",
             Content = "# B10\n\nİçerik",
+            ContentRevision = 1,
             Status = published ? PostStatus.Published : PostStatus.Draft,
             AuthorId = author.Id,
         };
@@ -100,6 +101,79 @@ public class AgentRunStatusQueryTests : IAsyncLifetime
         Assert.Equal("generation_delta", item.Kind);
         Assert.Null(item.Message); Assert.Null(item.Detail);
         Assert.NotNull((await CreateStatusHandler(user).Handle(new() { RunId = runId }, default)).Value!.Result!.UnavailableReason);
+    }
+
+    [Theory]
+    [InlineData("edit")]
+    [InlineData("republish")]
+    [InlineData("legacy-hash")]
+    [InlineData("citation-only")]
+    public async Task ArticleRevisionChange_MasksStatusReplayAndConversationHistory(string change)
+    {
+        var user = Guid.NewGuid();
+        var owner = $"u:{user:D}";
+        var article = await SeedArticleAsync(published: true);
+        await using var context = _fixture.CreateContext();
+        var citationOnly = change == "citation-only";
+        var resultJson = citationOnly
+            ? $$"""{"answer":"original answer","citations":[{"kind":"article","article_id":"{{article.Id:D}}","article_revision":{{article.ContentRevision}},"chunk_index":1}]}"""
+            : """{"answer":"original answer"}""";
+        var run = await AgentB10TestHost.SeedRunAsync(context, ownerKey: owner, articleId: citationOnly ? null : article.Id,
+            status: AgentRunStatus.Completed, resultJson: resultJson);
+        if (change == "legacy-hash")
+        {
+            run.ContextSnapshotJson = "{}";
+            await context.SaveChangesAsync();
+        }
+        await AgentB10TestHost.SeedAppliedEventAsync(context, run.Id, 1, "agent.run.progressed",
+            payloadJson: """{"event_sequence":1,"kind":"generation_delta","message":"original answer"}""");
+
+        var status = CreateStatusHandler(user);
+        var replay = CreateEventsHandler(user);
+        var history = new AgentConversationHistoryComposer(context, new AgentResultPresentationGuard(context));
+        Assert.Equal("original answer", (await status.Handle(new() { RunId = run.Id }, default)).Value!.Result!.Answer);
+        Assert.Equal("original answer", Assert.Single((await replay.Handle(new() { RunId = run.Id }, default)).Value!.Events).Message);
+        Assert.Equal(2, (await history.ComposeAsync(owner, run.ConversationId, AgentConversationTopics.Auto)).Count);
+
+        if (change == "republish")
+        {
+            // Republishing an identical body is still a different published revision.
+            await context.Posts.Where(p => p.Id == article.Id).ExecuteUpdateAsync(update => update
+                .SetProperty(p => p.Status, PostStatus.Draft)
+                .SetProperty(p => p.ContentRevision, article.ContentRevision + 1));
+            await context.Posts.Where(p => p.Id == article.Id).ExecuteUpdateAsync(update => update
+                .SetProperty(p => p.Status, PostStatus.Published)
+                .SetProperty(p => p.ContentRevision, article.ContentRevision + 2));
+        }
+        else
+        {
+            await context.Posts.Where(p => p.Id == article.Id).ExecuteUpdateAsync(update => update
+                .SetProperty(p => p.Content, "# Updated public article")
+                .SetProperty(p => p.ContentRevision, article.ContentRevision + 1));
+        }
+
+        var masked = (await status.Handle(new() { RunId = run.Id }, default)).Value!.Result!;
+        Assert.Null(masked.Answer);
+        Assert.NotNull(masked.UnavailableReason);
+        Assert.Null(Assert.Single((await replay.Handle(new() { RunId = run.Id }, default)).Value!.Events).Message);
+        Assert.Empty(await history.ComposeAsync(owner, run.ConversationId, AgentConversationTopics.Auto));
+    }
+
+    [Fact]
+    public async Task Run_WithNoSourcePin_CannotReturnAnswerFromPublishedArticle()
+    {
+        var user = Guid.NewGuid();
+        var article = await SeedArticleAsync(published: true);
+        await using var context = _fixture.CreateContext();
+        var run = await AgentB10TestHost.SeedRunAsync(context, ownerKey: $"u:{user:D}", articleId: article.Id,
+            status: AgentRunStatus.Completed, resultJson: """{"answer":"unverified revision"}""");
+        run.ArticleContentHash = null;
+        run.ContextSnapshotJson = "{}";
+        await context.SaveChangesAsync();
+
+        var result = (await CreateStatusHandler(user).Handle(new() { RunId = run.Id }, default)).Value!.Result!;
+        Assert.Null(result.Answer);
+        Assert.NotNull(result.UnavailableReason);
     }
 
     [Fact]

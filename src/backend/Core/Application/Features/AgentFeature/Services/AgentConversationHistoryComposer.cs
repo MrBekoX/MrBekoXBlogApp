@@ -138,6 +138,7 @@ public sealed class AgentConversationHistoryComposer(
             {
                 r.Id,
                 r.ArticleId,
+                r.ArticleContentHash,
                 r.ResultJson,
                 r.ContextSnapshotJson,
                 r.Question,
@@ -161,7 +162,7 @@ public sealed class AgentConversationHistoryComposer(
             }
 
             var presentation = await presentationGuard.CheckAsync(
-                new AgentRunResultContext(row.Id, row.ArticleId, row.ResultJson, row.ContextSnapshotJson),
+                new AgentRunResultContext(row.Id, row.ArticleId, row.ResultJson, row.ContextSnapshotJson, row.ArticleContentHash),
                 cancellationToken);
             if (!presentation.IsPresentable)
             {

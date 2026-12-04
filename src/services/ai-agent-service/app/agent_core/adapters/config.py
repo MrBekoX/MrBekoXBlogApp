@@ -35,6 +35,7 @@ __all__ = [
 ]
 
 DEFAULT_LLM_BASE_URL = "https://api.openai.com/v1"
+DEFAULT_OPENAI_MODEL = "gpt-6-luna"
 DEFAULT_EMBEDDING_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_EMBEDDING_MODEL = "text-embedding-3-small"
 DEFAULT_EMBEDDING_DIMENSIONS = 1536
@@ -87,12 +88,7 @@ class ProviderSettings(BaseModel):
 
 @dataclass(frozen=True)
 class LlmProviderSettings:
-    """Explicit Chat Completions capabilities of the configured endpoint/model.
-
-    Defaults preserve the existing compatible-provider contract. Operators must
-    select capabilities from that provider's documentation; model names never
-    trigger a silent endpoint, model or API migration.
-    """
+    """API protocol and capabilities of the configured generation model."""
 
     api_key: str = field(repr=False)
     model: str
@@ -102,12 +98,21 @@ class LlmProviderSettings:
     output_token_parameter: Literal["max_tokens", "max_completion_tokens"] = "max_tokens"
     supports_temperature: bool = True
     include_stream_usage: bool = True
+    api_mode: Literal["chat_completions", "responses"] = "chat_completions"
+    reasoning_effort: Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"] | None = None
 
     def __post_init__(self) -> None:
         if not self.api_key.strip():
             raise _config_error("AGENT_LLM_API_KEY is required.", "LlmProviderSettings")
         if not self.model.strip():
             raise _config_error("AGENT_LLM_MODEL is required.", "LlmProviderSettings")
+        if self.api_mode not in {"chat_completions", "responses"}:
+            raise _config_error(
+                "AGENT_LLM_API_MODE must be chat_completions or responses.",
+                "LlmProviderSettings",
+            )
+        if self.reasoning_effort not in {None, "none", "minimal", "low", "medium", "high", "xhigh", "max"}:
+            raise _config_error("AGENT_LLM_REASONING_EFFORT is invalid.", "LlmProviderSettings")
         if self.output_token_parameter not in {"max_tokens", "max_completion_tokens"}:
             raise _config_error(
                 "AGENT_LLM_OUTPUT_TOKEN_PARAMETER must be max_tokens or max_completion_tokens.",
@@ -122,15 +127,25 @@ class LlmProviderSettings:
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> "LlmProviderSettings":
         env = os.environ if environ is None else environ
+        base_url = env.get("AGENT_LLM_BASE_URL", "").strip().rstrip("/") or DEFAULT_LLM_BASE_URL
+        official_openai = base_url == DEFAULT_LLM_BASE_URL
+        model = env.get("AGENT_LLM_MODEL", "").strip() or (DEFAULT_OPENAI_MODEL if official_openai else "")
+        official_luna = official_openai and model == DEFAULT_OPENAI_MODEL
+        api_mode = env.get("AGENT_LLM_API_MODE", "").strip() or ("responses" if official_luna else "chat_completions")
+        reasoning_effort = env.get("AGENT_LLM_REASONING_EFFORT", "").strip()
+        if not reasoning_effort and official_luna and api_mode == "responses":
+            reasoning_effort = "none"
         return cls(
             api_key=env.get("AGENT_LLM_API_KEY", "").strip(),
-            model=env.get("AGENT_LLM_MODEL", "").strip(),
-            base_url=env.get("AGENT_LLM_BASE_URL", "").strip() or DEFAULT_LLM_BASE_URL,
+            model=model,
+            base_url=base_url,
             connect_timeout_seconds=env_float("AGENT_LLM_CONNECT_TIMEOUT", 10.0, env),
             request_timeout_seconds=env_float("AGENT_LLM_REQUEST_TIMEOUT", 120.0, env),
             output_token_parameter=env.get("AGENT_LLM_OUTPUT_TOKEN_PARAMETER", "").strip() or "max_tokens",
             supports_temperature=env_bool("AGENT_LLM_SUPPORTS_TEMPERATURE", True, env),
             include_stream_usage=env_bool("AGENT_LLM_STREAM_USAGE", True, env),
+            api_mode=api_mode,
+            reasoning_effort=reasoning_effort or None,
         )
 
 
@@ -173,13 +188,17 @@ class EmbeddingProviderSettings:
         env = os.environ if environ is None else environ
         key = env.get("AGENT_EMBEDDING_API_KEY", "").strip()
         chat_endpoint = env.get("AGENT_LLM_BASE_URL", "").strip().rstrip("/") or DEFAULT_LLM_BASE_URL
-        if not key and chat_endpoint != DEFAULT_LLM_BASE_URL:
-            raise _config_error("A non-OpenAI chat endpoint requires a separate AGENT_EMBEDDING_API_KEY.", "EmbeddingProviderSettings")
+        embedding_endpoint = env.get("AGENT_EMBEDDING_BASE_URL", "").strip().rstrip("/") or DEFAULT_EMBEDDING_BASE_URL
+        if not key and (chat_endpoint != DEFAULT_LLM_BASE_URL or embedding_endpoint != DEFAULT_EMBEDDING_BASE_URL):
+            raise _config_error(
+                "A custom generation or embedding endpoint requires AGENT_EMBEDDING_API_KEY.",
+                "EmbeddingProviderSettings",
+            )
         return cls(
             api_key=key or env.get("AGENT_LLM_API_KEY", "").strip(),
             model=env.get("AGENT_EMBEDDING_MODEL", "").strip() or DEFAULT_EMBEDDING_MODEL,
             dimensions=env_int("AGENT_EMBEDDING_DIMENSIONS", DEFAULT_EMBEDDING_DIMENSIONS, env),
-            base_url=env.get("AGENT_EMBEDDING_BASE_URL", "").strip() or DEFAULT_EMBEDDING_BASE_URL,
+            base_url=embedding_endpoint,
             connect_timeout_seconds=env_float("AGENT_EMBEDDING_CONNECT_TIMEOUT", 10.0, env),
             request_timeout_seconds=env_float("AGENT_EMBEDDING_REQUEST_TIMEOUT", 60.0, env),
             batch_size=env_int("AGENT_EMBEDDING_BATCH_SIZE", 32, env),

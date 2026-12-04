@@ -59,6 +59,25 @@ def test_foreign_chat_key_is_not_sent_to_openai_implicitly() -> None:
         })
 
 
+def test_openai_generation_key_requires_an_official_embedding_endpoint() -> None:
+    with pytest.raises(PortError, match="AGENT_EMBEDDING_API_KEY") as raised:
+        EmbeddingProviderSettings.from_env({
+            "AGENT_LLM_API_KEY": "generation-configuration-only",
+            "AGENT_EMBEDDING_BASE_URL": "https://embedding-provider.example/v1",
+        })
+    assert raised.value.code is AgentErrorCode.CONFIG_ERROR
+    assert "generation-configuration-only" not in str(raised.value)
+
+
+def test_embedding_key_fallback_accepts_normalized_openai_endpoints() -> None:
+    settings = EmbeddingProviderSettings.from_env({
+        "AGENT_LLM_API_KEY": "generation-configuration-only",
+        "AGENT_LLM_BASE_URL": " https://api.openai.com/v1/ ",
+        "AGENT_EMBEDDING_BASE_URL": " https://api.openai.com/v1/ ",
+    })
+    assert settings.api_key == "generation-configuration-only"
+
+
 def test_embedding_dedicated_key_takes_precedence() -> None:
     settings = EmbeddingProviderSettings.from_env({
         "AGENT_EMBEDDING_API_KEY": "dedicated-configuration-only",
@@ -116,7 +135,11 @@ def test_invalid_input_is_rejected_before_any_http_client_is_created(inputs) -> 
     assert provider._client is None
 
 
-@pytest.mark.parametrize("text", ["abc", "ş🙂漢" * 5000, "```python\n" + "print('hello')\n" * 5000 + "```"])
+@pytest.mark.parametrize(
+    "text",
+    ["abc", "ş🙂漢" * 5000, "```python\n" + "print('hello')\n" * 5000 + "```"],
+    ids=["short", "multibyte", "code-block"],
+)
 def test_utf8_split_preserves_original_text_and_bounds_every_segment(text: str) -> None:
     parts = _split_utf8(text)
     assert "".join(part for part, _ in parts) == text

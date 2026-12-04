@@ -1,8 +1,8 @@
 # AI agent service
 
 The Python 3.13 worker consumes blog agent jobs from RabbitMQ, retrieves verified
-blog and profile content, and publishes run events to the .NET backend. Chat
-completion uses the configured OpenAI-compatible model. Embeddings use OpenAI
+blog and profile content, and publishes run events to the .NET backend. The
+default generation model is OpenAI GPT-6 Luna. Embeddings use OpenAI
 `text-embedding-3-small` with 1536 dimensions.
 
 The production composition lives in `app/service_main.py`. Model credentials,
@@ -21,22 +21,35 @@ Required provider settings:
 
 | Variable | Purpose |
 | --- | --- |
-| `AGENT_LLM_API_KEY` | Chat completion API key |
-| `AGENT_LLM_MODEL` | Explicit chat model identifier |
-| `AGENT_EMBEDDING_API_KEY` | Embedding API key; defaults to `AGENT_LLM_API_KEY` |
+| `AGENT_LLM_API_KEY` | Generation API key |
+| `AGENT_LLM_MODEL` | Defaults to `gpt-6-luna` for the official OpenAI URL. Required for custom URLs. |
+| `AGENT_EMBEDDING_API_KEY` | Embedding API key. Falls back to `AGENT_LLM_API_KEY` when both URLs point to the official OpenAI endpoint. |
 | `AGENT_EMBEDDING_MODEL` | `text-embedding-3-small` |
 | `AGENT_EMBEDDING_BATCH_SIZE` | Embedding request batch size, at most 32 |
 | `AGENT_DB_PASSWORD` | Password for the worker's PostgreSQL connection |
 | `AGENT_CONTENT_BASE_URL` | Backend internal content API |
 | `AGENT_CONTENT_SERVICE_KEY` | Shared key for the internal content API |
 
-Chat capabilities are explicit: `AGENT_LLM_OUTPUT_TOKEN_PARAMETER` selects
-`max_tokens` (the existing default) or `max_completion_tokens`;
-`AGENT_LLM_SUPPORTS_TEMPERATURE` and `AGENT_LLM_STREAM_USAGE` default to `true`.
-Choose them from the actual endpoint/model documentation. Unsupported requested
-temperature or an invalid token parameter fails before HTTP; model names never
-silently switch providers or APIs. Transport tests do not certify a configured
-third-party model's semantic or parameter compatibility.
+Once PostgreSQL, RabbitMQ and the backend content service are configured, set
+`AGENT_LLM_API_KEY` to an OpenAI project key. With both base URLs set to
+`https://api.openai.com/v1` and `AGENT_EMBEDDING_API_KEY` empty, the worker uses that key for both generation and
+embeddings. Remove overrides for the old endpoint, model or embedding key when
+migrating an existing local file to this configuration.
+
+GPT-6 Luna on the official API uses Responses with `reasoning.effort=none` so
+that short routing and verification calls have enough visible output tokens.
+The worker keeps conversation state locally and sends `store: false`.
+A completed stream must include matching final text and provider token usage.
+See the [GPT-6 Luna model page](https://developers.openai.com/api/docs/models/gpt-6-luna)
+and [Responses migration guide](https://developers.openai.com/api/docs/guides/migrate-to-responses).
+
+`AGENT_LLM_API_MODE` can select `responses` or `chat_completions`. Other
+configured model IDs and custom URLs default to Chat Completions.
+`AGENT_LLM_REASONING_EFFORT` can override the model-specific effort.
+Chat Completions use `AGENT_LLM_OUTPUT_TOKEN_PARAMETER` to select
+`max_tokens` or `max_completion_tokens`. `AGENT_LLM_STREAM_USAGE` and
+`AGENT_LLM_SUPPORTS_TEMPERATURE` default to `true`. Responses only sends a
+requested temperature when effort is `none` and temperature support is enabled.
 
 Run token admission covers chat and uncached query embeddings. Content indexing
 has a separate durable owner for each article revision/hash and embedding model.
@@ -54,8 +67,8 @@ issue or charge a new embedding request. Indexing limits are per source version,
 not a global account spending limit across arbitrarily many authorized edits.
 
 The embedding endpoint has its own `AGENT_EMBEDDING_BASE_URL`; it does not inherit
-the chat provider's base URL. Configure a separate embedding key when the chat
-provider does not support the OpenAI embedding API.
+the chat provider's base URL. Configure a dedicated embedding credential whenever
+either base URL points to a custom endpoint.
 
 Canonical author profile JSON contains versioned source content and provenance.
 It remains an input to retrieval and citation validation. It does not provide
@@ -106,7 +119,13 @@ Alembic chain, checks persistent removal/restart behavior and vector constraints
 then verifies the new migration's downgrade/upgrade. It does not simulate an AI
 provider or certify semantic answer quality.
 
-Paid provider acceptance is separate and opt-in. After the owner authorizes real
+For a one-request live GPT-6 Luna smoke test, use
+`AGENT_RUN_PAID_TESTS=1 python -m pytest tests/live/test_openai_luna_generation.py -q`
+from the service directory. It uses the service `.env` or the file selected by
+`AGENT_ENV_FILE`, sends a fixed test prompt and checks the returned model and
+token usage.
+
+Paid retrieval acceptance is separate and opt-in. After the owner authorizes real
 calls, provide a **dedicated migrated test database**, provider keys and set
 `AGENT_RUN_PAID_TESTS=1`, then run
 `python -m pytest tests/live/test_openai_semantic_retrieval.py -q`.

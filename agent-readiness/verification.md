@@ -115,3 +115,88 @@ Static review, unit/contract/fixture, real PostgreSQL/RabbitMQ, browser with fix
 full-service acceptance and deployment/capacity will each receive their own final status. No real
 provider request, staging operation or deployment has been run. Paid acceptance is BLOCKED without
 an explicit operation-specific budget. Deployment/capacity is BLOCKED without an approved target and scenario.
+
+## GPT-6 Luna integration on 2026-12-03
+
+These results apply to the local changes based on `8dcefdc`.
+
+| Check | Result |
+| --- | --- |
+| Provider/configuration regressions and worker deadline | 93 passed and 3 skipped on Windows, including the opt-in live smoke skip |
+| Hash-locked runtime checks | Adapter, telemetry, dotenv and worker deadline tests passed 187 cases with two discovery skips. Production composition and evaluation gates passed 19 cases with the live smoke skipped |
+| Brokerless CI subset on hash-locked Windows Python | 1,090 passed and 75 skipped. Live provider and network opt-ins were disabled |
+| Worker state, QA and research | 89 passed on Windows. The three deadline regressions also reproduced against the previous worker |
+| Compose and deployment preflight | 25 passed |
+| Existing local Docker configuration | Compose validation exited 0 with a process-only placeholder key. The rendered worker environment resolved to GPT-6 Luna over Responses and reused the key for OpenAI embeddings |
+| Canonical profile manifest | Check exited 0 |
+| Grounding corpus | Nine grounding cases and 24 behavior cases validated offline, with zero provider calls |
+| Real PostgreSQL | All 63 storage tests passed against a disposable embedded PostgreSQL cluster, with successful migrations to `0009`, down to `0005` and back to `0009`. The Windows test cluster used the C locale |
+| PostgreSQL deadline and cancellation fencing | 7 integration tests passed against a separate disposable PostgreSQL cluster |
+| Real RabbitMQ | 17 broker tests passed on the CI-pinned 4.3.6 image, including consumer recovery after a real broker restart. Fixed loopback ports and a disposable persistent test volume kept the endpoint and topology stable across restart |
+| Live OpenAI Responses and semantic acceptance | Pending an authorized OpenAI project key and paid test opt-in |
+
+The local default is `gpt-6-luna` through the official Responses API. The actual
+Docker configuration uses the generation key for OpenAI embeddings when a separate
+embedding key is absent. See the [model documentation](https://developers.openai.com/api/docs/models/gpt-6-luna)
+and [streaming contract](https://developers.openai.com/api/reference/resources/responses/streaming-events).
+
+## OpenAI generation retry policy on 2026-12-04
+
+OpenAI generation honors a temporary failure's `Retry-After` within the run
+deadline and attempt budget. Billing and quota failures end the call. Ambiguous
+server and transport failures after send retain uncertain usage. See the
+[OpenAI rate limit guide](https://developers.openai.com/api/docs/guides/rate-limits).
+
+| Check | Result |
+| --- | --- |
+| Hash-locked Windows Python brokerless CI subset | 1,111 passed, 75 skipped. This includes updated OpenAI transport, budget and telemetry coverage |
+| Combined real PostgreSQL and RabbitMQ | 140 passed on hash-locked Windows Python across `worker`, `intake`, `control`, `events`, `content_sync`, `integration` and `messaging_broker`. The test cluster used C locale, the broker used the pinned RabbitMQ 4.3.6 image and both used isolated loopback endpoints |
+| Live OpenAI and full-service acceptance | Pending. Paid and external-network tests were disabled for the above runs |
+
+## Application acceptance checks on 2026-12-04
+
+| Check | Result |
+| --- | --- |
+| Local Compose and author bundle | A process-only placeholder rendered through Compose. The worker settings resolved to GPT-6 Luna over Responses and selected one key for generation and embeddings. Validation of the configured read-only author bundle passed |
+| Deployment checks | 25 passed with Python UTF-8 mode |
+| .NET API and delivery | 28 passed against disposable PostgreSQL and RabbitMQ. Coverage included outbox delivery, broker outage recovery, cancellation, late completion rejection, content removal masking, SignalR, SSE and credential lifetime |
+| Browser acceptance | Eight Chrome fixture scenarios passed on Next.js `16.4.6`, including reconnect, lost terminal events and provisional terminal recovery |
+| Frontend checks | 283 Vitest cases passed with one worker. Lint exited 0 with 20 warnings. The production Next.js `16.4.6` build completed with TypeScript checking enabled |
+| Frontend dependency gate | The `16.4.1` build stopped with a security update notice. Next.js and its ESLint configuration were pinned to `16.4.6` and the lock integrity matched the official npm metadata. The runtime high-severity audit gate passed with three remaining moderate findings in the DOMPurify and typography dependency chains |
+| Live OpenAI and full service | Pending on an authorized OpenAI project key and live test opt-in |
+
+The frontend patch includes the fixes described in the
+[November 2026 Next.js security release](https://nextjs.org/blog/november-2026-security-release).
+The browser and .NET results cover their separate fixture and real-infrastructure paths.
+
+The DOMPurify finding remains dependency-maintenance work. The agent answer
+path renders React Markdown. The separate Mermaid renderer delivers SVG image
+data from an opaque iframe and serves a bundle containing DOMPurify 3.4.12.
+The lock resolves a separate copy at 3.4.17. Both versions should be tracked
+against the [DOMPurify advisory](https://github.com/advisories/GHSA-qm7q-q8h9-jg8q).
+
+## Live OpenAI smoke on 2026-12-04
+
+The opt-in GPT-6 Luna smoke test passed against the official Responses endpoint
+with the supplied project credential. One generation request returned the
+expected answer, the Luna model family and provider-reported input and output
+token usage. The embedding, semantic quality and HTTPS full-service gates
+require their separate acceptance evidence.
+
+## Media migration and security verification on 2026-12-04
+
+The API now uses Magick.NET Q16 for image processing and a constrained FFmpeg
+8.1.4 executable for APNG decoding and the bounded static PNG fallback. The API
+image includes the FFmpeg source archive, LGPL notice and build recipe.
+
+| Check | Result |
+| --- | --- |
+| Media compatibility | 108 tests passed on Windows and 108 passed on Linux amd64 with the bundled FFmpeg build. Coverage includes original PNG16 channel precision and alpha, GIF/WebP/APNG animation, thumbnails and cancellation |
+| Media resource checks | Six isolated Linux cases completed within a 384 MiB container limit. These included exact-cap PNG16, near-cap GIF/APNG and a 10-image batch under the 20 MiB HTTP envelope. No cgroup memory-limit or OOM events occurred |
+| .NET brokerless CI subset | 477 passed, including the media suite |
+| Worker brokerless CI subset | 1,113 passed and 75 skipped with paid and network opt-ins disabled |
+| Frontend | 283 tests passed. ESLint exited 0 with errors-only output. The AMD64 production image built and passed standalone homepage and Mermaid route checks |
+| Deployment configuration | 31 tests passed |
+| Dependency advisories | .NET with transitive dependencies, 74 Python lock entries and the production npm lock reported zero known advisories. The npm lock resolves DOMPurify 3.5.0. The Mermaid vendor bundle is a separate dependency artifact |
+| Upload security review | Codex Security Standard completed a scoped source review with zero reported findings in the upload pipeline |
+| Container and secret checks | Trivy found no HIGH or CRITICAL vulnerabilities and no secret matches in the three local AMD64 application images. A separate secret scan of the reviewed source also returned zero matches |

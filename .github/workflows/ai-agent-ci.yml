@@ -61,6 +61,13 @@ jobs:
       - name: Build
         run: dotnet build src/backend/Presentation/Api.Tests/BlogApp.Presentation.Api.Tests.csproj -c Release --no-restore
 
+      - name: Build pinned APNG test codec
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config zlib1g-dev xz-utils
+          bash docker/backend/build-apng-ffmpeg.sh "$RUNNER_TEMP/blogapp-ffmpeg"
+          echo "BLOGAPP_FFMPEG_PATH=$RUNNER_TEMP/blogapp-ffmpeg/bin/ffmpeg" >> "$GITHUB_ENV"
+
       # Broker/postgres gerektirmeyen sınıflar (B11 envanteri + sonraki teslimlerin
       # saf kural testleri; fixture'sız sınıf listesi raporda). Who am I: v1/v2/v3
       # sözleşme ayna + fixture + kural testleri ve WhoAmI ad alanındaki saf testler.
@@ -280,6 +287,13 @@ jobs:
 
       # TAM dotnet suite (broker+postgres senaryoları dahil; xunit seriler —
       # xunit.runner.json parallelizeAssembly/TestCollections=false).
+      - name: Build pinned APNG test codec
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config zlib1g-dev xz-utils
+          bash docker/backend/build-apng-ffmpeg.sh "$RUNNER_TEMP/blogapp-ffmpeg"
+          echo "BLOGAPP_FFMPEG_PATH=$RUNNER_TEMP/blogapp-ffmpeg/bin/ffmpeg" >> "$GITHUB_ENV"
+
       - name: Dotnet full suite (real broker + postgres)
         timeout-minutes: 60
         run: dotnet test src/backend/Presentation/Api.Tests/BlogApp.Presentation.Api.Tests.csproj -c Release --no-build --nologo --logger "console;verbosity=normal"

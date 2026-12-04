@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+import random
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from contextlib import nullcontext
@@ -59,6 +60,7 @@ _CHARS_PER_TOKEN = 4.0
 
 #: Retryden önce kalan süre bu eşiğin altındaysa denenmez (saniye).
 _MIN_RETRY_SECONDS = 0.05
+_RETRY_CANCEL_POLL_SECONDS = 0.1
 
 
 def estimate_tokens(text: str) -> int:
@@ -93,6 +95,22 @@ def assert_active(cancel: CancellationToken | None, deadline: Deadline | None) -
         deadline.raise_if_exceeded()
     if cancel is not None:
         cancel.raise_if_cancelled()
+
+
+async def _wait_before_retry(
+    delay: float, cancel: CancellationToken | None, deadline: Deadline | None,
+) -> None:
+    if delay <= 0:
+        return
+    if cancel is None:
+        await asyncio.sleep(delay)
+    else:
+        loop = asyncio.get_running_loop()
+        until = loop.time() + delay
+        while (remaining := until - loop.time()) > 0:
+            assert_active(cancel, deadline)
+            await asyncio.sleep(min(remaining, _RETRY_CANCEL_POLL_SECONDS))
+    assert_active(cancel, deadline)
 
 
 @dataclass
@@ -309,30 +327,33 @@ class BudgetGuard:
                         self._event(action_id=action_id, kind=kind, attempt=attempt,
                                     outcome="uncertain", uncertain=True, estimated=True),
                     )
-                    if (error.code is not AgentErrorCode.CANCELLED and error.retryable
-                            and attempt < max_attempts
-                            and (deadline is None or deadline.remaining() > _MIN_RETRY_SECONDS)):
-                        retry_reason = error.code
-                        continue
-                    raise
-                if error.code is AgentErrorCode.BUDGET_EXHAUSTED:
+                elif error.code is AgentErrorCode.BUDGET_EXHAUSTED:
                     await self.release(call_reservation)
                     if token_reservation is not None:
                         await self.release(token_reservation)
                     raise
-                # Başarısız deneme bütçeyi tüketti: çağrı commit, token release.
-                await self.commit(call_reservation, 1)
-                if token_reservation is not None:
-                    await self.release(token_reservation)
-                self._emit(
-                    events, events_sink,
-                    self._event(action_id=action_id, kind=kind, attempt=attempt, outcome="failed"),
-                )
-                if error.retryable and attempt < max_attempts:
-                    if deadline is None or deadline.remaining() > _MIN_RETRY_SECONDS:
-                        retry_reason = error.code
-                        continue
-                raise
+                else:
+                    # Başarısız deneme bütçeyi tüketti: çağrı commit, token release.
+                    await self.commit(call_reservation, 1)
+                    if token_reservation is not None:
+                        await self.release(token_reservation)
+                    self._emit(
+                        events, events_sink,
+                        self._event(action_id=action_id, kind=kind, attempt=attempt, outcome="failed"),
+                    )
+                if error.code is AgentErrorCode.CANCELLED or not error.retryable or attempt >= max_attempts:
+                    raise
+                delay = 0.0
+                if error.retry_after_seconds is not None:
+                    # Back off when the provider has no hint. Never shorten a server delay.
+                    backoff = 0.5 * 2 ** min(attempt - 1, 4) * random.uniform(0.75, 1.0)
+                    delay = max(error.retry_after_seconds, backoff)
+                remaining = deadline.remaining() if deadline is not None else self._policy.max_duration_seconds
+                if delay + _MIN_RETRY_SECONDS >= remaining:
+                    raise
+                await _wait_before_retry(delay, cancel, deadline)
+                retry_reason = error.code
+                continue
             except asyncio.CancelledError:
                 await self._record_interruption(
                     action_id=action_id, kind=kind, attempt=attempt,

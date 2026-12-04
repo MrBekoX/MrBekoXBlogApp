@@ -17,6 +17,8 @@ ARTICLE = """# Onion Architecture
 Dış katmanlar içe bağımlıdır; Domain ve Application altyapı ayrıntılarına bağımlı değildir.
 
 ```bash
+dotnet add Core/Demo.Application reference Core/Demo.Domain
+dotnet add Infrastructure/Demo.Infrastructure reference Core/Demo.Application
 dotnet add Infrastructure/Demo.Persistence reference Core/Demo.Application
 ```
 
@@ -67,6 +69,9 @@ def test_comparison_uses_dynamic_article_roles_and_exact_quotes_from_each_source
     assert result is not None
     assert all(word in result.answer for word in ("Application", "Persistence", "Application Core", "Infrastructure",
         "ICatalogRepository", "CatalogRepository", "AddScoped", "AddCatalogStorage", "Program.cs"))
+    assert "Application, Domain’e" in result.answer and "Infrastructure, Application’a" in result.answer
+    assert "dotnet add Core/Demo.Application reference Core/Demo.Domain" in result.article_quotes
+    assert "dotnet add Infrastructure/Demo.Infrastructure reference Core/Demo.Application" in result.article_quotes
     assert all(quote and quote in ARTICLE for quote in result.article_quotes)
     assert all(url == DOCS_URL and quote in DOCS for url, quote in result.web_quotes)
     assert 1 <= len(result.article_quotes) <= 12 and 1 <= len(result.web_quotes) <= 6
@@ -81,8 +86,11 @@ def test_comparison_uses_dynamic_article_roles_and_exact_quotes_from_each_source
     ARTICLE.replace("CatalogDbContext context", "string label").replace("services.AddDbContext<CatalogDbContext>();", ""),
     ARTICLE + "\n```csharp\n// Domain/ICatalogRepository.cs\npublic interface ICatalogRepository { }\n```\n",
     ARTICLE + "\n```csharp\n// Infrastructure/CatalogRepository.cs\npublic class CatalogRepository(CatalogDbContext context) : ICatalogRepository { }\n```\n",
+    ARTICLE.replace("dotnet add Core/Demo.Application reference Core/Demo.Domain", ""),
+    ARTICLE.replace("dotnet add Infrastructure/Demo.Infrastructure reference Core/Demo.Application", ""),
 ], ids=["not-wired-at-startup", "different-registered-implementation", "reverse-project-reference",
-        "conflicting-prose-interface-placement", "no-ef-core-proof", "ambiguous-code-interface", "ambiguous-code-class"])
+        "conflicting-prose-interface-placement", "no-ef-core-proof", "ambiguous-code-interface", "ambiguous-code-class",
+        "missing-domain-edge", "missing-infrastructure-edge"])
 def test_missing_or_conflicting_article_proof_does_not_produce_a_comparison(article):
     assert build_documented_repository_comparison(QUESTION, "tr", article, {DOCS_URL: DOCS}) is None
 

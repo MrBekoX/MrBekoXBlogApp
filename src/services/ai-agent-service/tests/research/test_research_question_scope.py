@@ -11,7 +11,7 @@ from agent_core.grounding import split_answer
 from agent_core.models import ArticleSnapshot, BudgetProfile, ExecutionContext, RunStatus, compute_content_hash
 from agent_core.ports import ModelResponse, ModelUsage, WebSearchResult
 from agent_core.research.models import SourceLedgerEntry
-from agent_core.research.nodes import _documented_repository_proof
+from agent_core.research.nodes import _documented_answer
 from agent_core.research.planning import build_sub_questions, extract_claims, is_article_comparison_question, is_article_review_question
 from agent_core.research.runner import run_deep_research
 from agent_core.state.artifacts import InMemoryArtifactStore
@@ -152,10 +152,10 @@ def test_documented_comparison_requires_exact_verified_articles_and_web_bindings
         web_quotes=((documents[0], "Absent official quote" if issue == "wrong-web-quote" else quote),))
     monkeypatch.setattr("agent_core.research.nodes.build_documented_repository_comparison", lambda *args: proof)
     context = SimpleNamespace(question=ONION_QUESTION, run_id=run_id, language="tr")
-    result = _documented_repository_proof({"context": context, "snapshot": article, "sources": sources},
-                                         SimpleNamespace(tasks=SimpleNamespace(artifacts=artifacts)))
+    result = _documented_answer({"context": context, "snapshot": article, "sources": sources},
+                                SimpleNamespace(tasks=SimpleNamespace(artifacts=artifacts)))
     if issue is None:
-        assert result == (proof.answer, [sources[0]])
+        assert result == (proof.answer, [sources[0]], True)
     else:
         assert result is None
 

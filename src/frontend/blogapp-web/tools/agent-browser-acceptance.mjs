@@ -201,7 +201,7 @@ try {
       for (const socket of ctx.sockets) socket.terminate();
     };
     if (terminalRestoreCases.includes(name)) {
-      const answerVisible = 'document.body.textContent.includes("Verified queue guidance.")';
+      const answerVisible = 'Boolean(document.body?.textContent?.includes("Verified queue guidance."))';
       await until(() => cdp.evaluate(answerVisible), `${name}: authorized terminal restoration`);
       if (name === 'scope_switch') {
         const switchTopic = (topic) => cdp.evaluate(`(() => {

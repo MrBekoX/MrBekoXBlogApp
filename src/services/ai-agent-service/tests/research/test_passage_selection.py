@@ -70,3 +70,17 @@ def test_passages_prioritize_answer_context_and_respect_explicit_proof_bounds():
     assert passage.source_id == "docs"
     assert "committing the project settings file" in passage.text
     assert len(passage.text) <= 250
+
+
+def test_explicit_project_scope_prefers_its_configuration_artifact_over_adjacent_scope_settings():
+    local = ("Local scope\nThe local MCP server configuration is automatically loaded for the current project. "
+             "The project also has team settings. You can commit the shared settings file at .claude/settings.json.")
+    project = ("Project scope\nStore the server configuration in .mcp.json at the root. "
+               "Commit this file so other collaborators receive it.")
+    text = f"{local}\n\n{SPACER}\n\n{project}"
+
+    [passage] = select_question_passages(MCP_QUESTION, "Claude Code context", [QuestionPage("docs", text, 0)],
+        max_passages=1, max_total_chars=270)
+
+    assert "Project scope" in passage.text and ".mcp.json" in passage.text
+    assert ".claude/settings.json" not in passage.text

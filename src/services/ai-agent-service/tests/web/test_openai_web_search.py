@@ -99,6 +99,28 @@ def test_production_search_binding_uses_only_structured_urls_and_charges_both_bu
     assert len(received) == 1
 
 
+def test_native_search_keeps_official_product_documentation_and_ranks_the_requested_topic(monkeypatch):
+    mcp = "https://code.claude.com/docs/en/mcp"
+    settings = "https://code.claude.com/docs/en/settings"
+    api_docs = "https://platform.claude.com/docs/en/agents-and-tools/mcp-connector"
+    query = "Claude Code’da proje kapsamındaki MCP sunucusu ayarı nasıl paylaşılır? Resmî Claude Code belgelerine dayan."
+    sent = []
+
+    def respond(request):
+        sent.append(json.loads(request.content))
+        payload = native_output()
+        payload["output"][0]["action"]["sources"] = [{"type": "url", "url": url} for url in (settings, mcp)]
+        payload["output"][1]["content"][0]["annotations"] = [{"type": "url_citation", "url": api_docs, "title": "API docs"}]
+        return httpx.Response(200, json=payload)
+
+    mock_client(monkeypatch, respond)
+    tool = research_tools_from_env(ENV)(guard_for_test())["search_web"]
+    results = asyncio.run(tool.search(query, max_results=2))
+
+    assert sent[0]["tools"][0]["filters"] == {"allowed_domains": ["code.claude.com"]}
+    assert [result.url for result in results] == [mcp, settings]
+
+
 @pytest.mark.parametrize("environment", [
     {"AGENT_WEB_SEARCH_PROVIDER": "openai"},
     {**ENV, "AGENT_WEB_SEARCH_URL": "https://custom.example/"},

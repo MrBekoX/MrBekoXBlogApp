@@ -4,7 +4,7 @@ Akış::
 
     pinlenmiş snapshot → canonical belge (ProfileKnowledgeRepository)
       → güvenilen gizlilik politikası (kod; retrieval'a bağlı değil)
-      → (politika-yalnız / AUTO ziyaretçi kimliği → deterministik cevap)
+      → (politika-yalnız / ziyaretçi kimliği / yayımlanmış tanıtım → deterministik cevap)
       → lexical retrieval (yalnız retrievable public bölümler, bütçeli top-k)
       → kanıt yeterliliği (yetersiz → deterministik "profilde yok" cevabı)
       → model.complete (stream YOK, temperature 0, bütçe guard'lı)
@@ -57,6 +57,7 @@ from ..models import (
 )
 from ..ports import BudgetKind, BudgetStore, CancellationToken, ModelRequest, ProgressSink
 from ..state.events import UsageEvent, usage_record_from_events
+from .chunking import chunk_section
 from .detection import (
     ProfileIdentity,
     detect_question_language,
@@ -97,6 +98,14 @@ MSG_VALIDATION_COMPLETED = "profil cevabı denetlendi"
 
 _NOT_PINNED_MESSAGE = "profil kaynağı bu run için sabitlenmedi"
 _NOT_WIRED_MESSAGE = "profil bilgi deposu bu çalışmaya bağlı değil; onaylı kaynak olmadan profil cevabı üretilmez"
+
+_OVERVIEW_QUESTIONS = (
+    "{name} kim", "{name} kimdir", "{name} hakkinda bilgi ver",
+    "{name} hakkinda kisaca bilgi ver", "bana {name} hakkinda bilgi ver",
+    "{name} ile ilgili acik profil var mi",
+    "{name} tanit", "{name} i tanit", "{name} yi tanit", "{name} u tanit", "{name} yu tanit",
+    "who is {name}", "tell me about {name}", "introduce {name}",
+)
 
 
 @dataclass(frozen=True)
@@ -178,6 +187,26 @@ def _owner_overview_question(language: str, identity: ProfileIdentity) -> str:
     return f"{identity.display_name} kimdir?" if _is_tr(language) else f"Who is {identity.display_name}?"
 
 
+def _published_overview_source(
+    document: ProfileDocument, question: str, identity: ProfileIdentity, *, visitor_note: bool,
+) -> EvidenceEntry | None:
+    normalized = " ".join(tokenize(question))
+    named_overview = any(
+        normalized == template.format(name=name)
+        for name in (" ".join(tokenize(alias)) for alias in identity.aliases)
+        if name
+        for template in _OVERVIEW_QUESTIONS
+    )
+    visitor_overview = visitor_note and normalized in {"ben kimim", "who am i"}
+    if not (named_overview or visitor_overview) or not document.approved or document.status != "public":
+        return None
+    section = document.section("overview")
+    if section is None or not section.retrievable:
+        return None
+    chunks = chunk_section(document, section)
+    return EvidenceEntry(label="S1", chunk=chunks[0]) if chunks else None
+
+
 #: Yönlendirme ipucu konuları: aktif profilde bulunan bölümlerden türetilir
 #: (kaldırılmış bölüm ipucunda da önerilmez). (önek, TR, EN)
 _TOPIC_HINTS: tuple[tuple[str, str, str], ...] = (
@@ -213,7 +242,7 @@ def _insufficient_text(document: ProfileDocument, language: str, *, unverified: 
         lead = (
             f"Bu soruya {owner} için profil kaynağından doğrulanabilir bir cevap üretemedim; tahminle cevap vermiyorum."
             if unverified
-            else f"{owner} için yayımlanmış profil kaynağında bu bilgi yok; tahminle cevap vermiyorum."
+            else f"{owner} için yayımlanmış profilde bu soruyu yanıtlayacak yeterli kaynak bulamadım; tahminle cevap vermiyorum."
         )
         topics = _available_topics(document, turkish=True)
         hint = f"Profilde {_join_topics(topics, 've')} hakkında soru sorabilirsiniz." if topics else ""
@@ -221,7 +250,7 @@ def _insufficient_text(document: ProfileDocument, language: str, *, unverified: 
         lead = (
             f"I could not produce an answer that can be verified against the profile source for {owner}; I won't guess."
             if unverified
-            else f"The published profile source for {owner} does not contain this information; I won't guess."
+            else f"I could not find enough evidence in the published profile for {owner} to answer this question; I won't guess."
         )
         topics = _available_topics(document, turkish=False)
         hint = f"You can ask about {_join_topics(topics, 'and')}." if topics else ""
@@ -651,6 +680,23 @@ async def run_profile_rag(
                     route, context, status=RunStatus.COMPLETED, usage=usage(),
                     answer=policy_only_answer(verdict, answer_language, channels, identity=identity),
                 ),
+                state,
+            )
+
+        overview = None if verdict.flagged else _published_overview_source(
+            document, plan.original_question, identity, visitor_note=plan.visitor_note,
+        )
+        if overview is not None:
+            # Quote only the public body, with the normal snapshot-bound citation.
+            heading = "Yayımlanmış profilin tanıtım bölümünden" if _is_tr(answer_language) else (
+                "From the published profile's introduction"
+            )
+            quote = "\n".join(f"> {line}" for line in overview.chunk.text.splitlines())
+            citations = _citations(document, [overview], answer_language)
+            answer = "\n\n".join(part for part in (visitor_note, heading, quote) if part)
+            state["path"] = "published_overview"
+            return ProfileRunResult(
+                _outcome(route, context, status=RunStatus.COMPLETED, usage=usage(), answer=answer, citations=citations),
                 state,
             )
 

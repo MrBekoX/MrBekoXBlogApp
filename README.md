@@ -384,6 +384,14 @@ python -m app.service_main
 The service environment template documents the full settings. Never commit local
 environment files, real profile bundles or provider credentials.
 
+## Release Images and Production
+
+The public [release image workflow](.github/workflows/image-build.yml) builds and
+scans code images. Published releases include `release-manifest.json` with their
+image digests. Production configuration, preflight and operator runbooks live in
+the private [MrBekoXBlogApp-deploy](https://github.com/MrBekoX/MrBekoXBlogApp-deploy)
+repository.
+
 ## Observability
 
 - **Backend metrics**: internal-host restricted `/metrics`.

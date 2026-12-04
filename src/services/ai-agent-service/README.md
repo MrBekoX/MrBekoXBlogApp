@@ -74,15 +74,18 @@ Canonical author profile JSON contains versioned source content and provenance.
 It remains an input to retrieval and citation validation. It does not provide
 embedding vectors or replace the embedding model.
 
-Real profile preparation stays private. The generic `deploy/profile_bundle.py`
-tool preserves approved Markdown bytes and builds a Git-ignored bundle; both
-services mount that same bundle read-only at runtime. Never put personal source
-or generated profile files in Git, build contexts, image layers or registries.
+Real profile preparation stays private. Use `profile_bundle.py` from `deploy/` in the
+private [MrBekoXBlogApp-deploy](https://github.com/MrBekoX/MrBekoXBlogApp-deploy)
+checkout. The [local Docker setup](../../../docker/README.md) shows how to run
+the helper by absolute path. It preserves approved Markdown bytes and builds a
+Git-ignored bundle. Both services mount that same bundle read-only at runtime.
+Never put personal source or generated profile files in Git, build contexts,
+image layers or registries.
 Run `python tools/verify_profile.py /absolute/private/profile-directory` for an
 offline check of the worker's exact profile reader and request-local owner route.
 
 For the complete production stack and resource limits, see
-[`deploy/PRODUCTION_DEPLOYMENT.md`](../../../deploy/PRODUCTION_DEPLOYMENT.md).
+`PRODUCTION_DEPLOYMENT.md` under `deploy/` in the private deployment repository.
 Preparing the files does not start the stack or call the provider.
 
 ## Local setup and checks

@@ -2,8 +2,9 @@
 
 `docker-compose.yml` runs PostgreSQL, Redis, a loopback-only management broker,
 .NET API, the real Python worker, a one-shot Python migration and Next.js. This
-file is for a development workstation. Use `deploy/docker-compose.prod.yml` for
-EC2, with role-separated broker identities and the EC2 preflight/runbook.
+file is for a development workstation. The production Compose configuration and
+operator runbook live in the private
+[MrBekoXBlogApp-deploy](https://github.com/MrBekoX/MrBekoXBlogApp-deploy) repository.
 
 Copy `.env.example` to `.env` and configure the actual database, broker, JWT,
 admin, internal-service and provider settings locally. Set `PUBLIC_AUTHOR_NAME` to the approved public author name; the local frontend
@@ -25,11 +26,13 @@ and must never be committed, baked into images or uploaded to a registry.
 Starting the real worker can incur embedding charges during content sync.
 
 Prepare the approved bundle privately before starting the local stack. If it has
-not already been prepared, use the generic tool from the repository root:
+not already been prepared, run the helper from a separate private deployment
+checkout. Replace `/absolute/path/to/MrBekoXBlogApp-deploy` with its absolute path
+and run these commands from the public repository root:
 
 ```bash
-python deploy/profile_bundle.py build --source /absolute/private/approved-profile.source.md --output private/production-author-profile --as-of YYYY-MM-DD --approved
-python deploy/profile_bundle.py validate private/production-author-profile
+python "/absolute/path/to/MrBekoXBlogApp-deploy/deploy/profile_bundle.py" build --source /absolute/private/approved-profile.source.md --output private/production-author-profile --as-of YYYY-MM-DD --approved
+python "/absolute/path/to/MrBekoXBlogApp-deploy/deploy/profile_bundle.py" validate private/production-author-profile
 ```
 
 Choose the approved source's actual as-of date. Existing nonempty output is never
@@ -37,8 +40,8 @@ overwritten. The local default `../private/production-author-profile` resolves
 from `docker/` to the Git-ignored repository `private/` directory. Both services
 mount those exact same bytes; the API uses `/app/content/author-profile` and the
 worker uses `/srv/content/author-profile`. A custom local path can be absolute or
-relative to `docker/`; production requires an absolute Linux host path. Keep the
-source and bundle outside images, registries, Git and public artifacts.
+relative to `docker/`. Keep the source and bundle outside images, registries,
+Git and public artifacts.
 
 The exact API reader also supports an offline check before database or HTTP
 startup, using a previously built API binary:

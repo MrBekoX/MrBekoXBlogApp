@@ -85,6 +85,22 @@ def test_deterministic_gates_reject_invalid_numbers_and_links_even_if_judge_says
     assert result.answer == "" and result.rejected
 
 
+@pytest.mark.parametrize(("answer", "accepted"), [
+    ("Yazıya göre bağımlılıklar içe yönelir.", True),
+    ("Yazıda bağımlılıkların içe yöneldiği anlatılıyor.", True),
+    ("The post states that dependencies flow inward.", True),
+    ("Yazılım kuralına göre bağımlılıklar içe yönelir.", False),
+    ("Bağımlılıklar içe yönelir.", False),
+])
+def test_research_article_attribution_accepts_normal_article_wording_without_external_proof(answer, accepted):
+    quote = "Bu örnekte bağımlılıklar dış katmanlardan içe doğru yönelir."
+    raw = verdict(answer, quote, supported=True)
+    raw["segments"][0]["answers_question"] = True
+    result = _parse_verdict(json.dumps(raw), split_answer(answer),
+                            [GroundingEvidence("S1", quote, role="article_claim")], require_question_answer=True)
+    assert bool(result.answer) is accepted
+
+
 @pytest.mark.parametrize(("answer", "answer_language", "source", "source_language", "supported"), [
     ("Use 100–1,000 items.", "en-US", "Use 100 to 1000 items.", "en", True),
     ("Use 1,000 to 100 items.", "en", "Use 100 to 1000 items.", "en", False),

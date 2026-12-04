@@ -42,9 +42,9 @@ _GROUPED_NUMBERS = {
     "tr": (re.compile(r"(?<![\w.,])[1-9]\d{0,2}(?:\.\d{3})+(?:,\d+)?(?:[eE][+-]?\d+)?(?!\w|[.,]\d)"), "."),
 }
 _ARTICLE_ATTRIBUTION = re.compile(
-    r"\b(?:article|author|makale\w*|yazar\w*)\b.*\b(?:states?|says?|claims?|recommends?|"
-    r"according|reports?|belirt\w*|soyl\w*|iddia\w*|oner\w*|gore)\b|"
-    r"\baccording to (?:the )?(?:article|author)\b", re.I)
+    r"\b(?:article|post|author|makale\w*|yazar\w*|yazi(?:ya|da|daki|nin)?)\b.*\b(?:states?|says?|claims?|recommends?|"
+    r"according|reports?|belirt\w*|soyl\w*|iddia\w*|oner\w*|anlat\w*|gore)\b|"
+    r"\baccording to (?:the )?(?:article|post|author)\b|^(?:bu |ilgili )?(?:yazida|makalede)\b", re.I)
 _QA_SOURCE_ABSENCE = re.compile(
     r"^(?:(?:the|this|these) )?(?:(?:provided|given|available|retrieved|reviewed|consulted|searched) )?"
     r"(?:article|context|sources?|excerpts?|evidence|text) "
@@ -393,7 +393,7 @@ def _parse_verdict(
             if all(source.role == "article_claim" for source in selected):
                 # An article can establish its own stated position, not the
                 # truth of a researched conclusion lacking external evidence.
-                valid = valid and bool(_ARTICLE_ATTRIBUTION.search(fold_text(segment.text)))
+                valid = valid and bool(_ARTICLE_ATTRIBUTION.search(fold_text(normalize_segment(segment.text))))
             if segment.code:
                 # Source code is never authorized by an unrelated prose quote.
                 body = "\n".join(segment.text.splitlines()[1:-1]).strip()

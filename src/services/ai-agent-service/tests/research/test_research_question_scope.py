@@ -289,8 +289,12 @@ def test_question_evidence_is_checked_independently_of_coexisting_article_claims
         assert not result.outcome.citations
 
 
-@pytest.mark.parametrize("bind_article", [True, False], ids=["article-and-web", "web-only-is-partial"])
-def test_focused_article_comparison_checks_original_article_and_independent_web_bindings(monkeypatch, bind_article):
+@pytest.mark.parametrize(("bind_article", "aggregate_complete", "remaining_request"), [
+    (True, True, False), (False, True, False), (True, False, False), (True, False, True),
+], ids=["article-and-web", "web-only-is-partial", "complete-proof-resolves-aggregate-false", "missing-user-request-remains-partial"])
+def test_focused_article_comparison_checks_original_article_and_independent_web_bindings(
+    monkeypatch, bind_article, aggregate_complete, remaining_request,
+):
     article_text = ("Onion Architecture yaklaşımında Domain ve Application, Infrastructure ayrıntılarından bağımsızdır "
                     "ve bağımlılıklar içe yönelir. Repository arayüzü Application içinde, uygulaması Persistence "
                     "katmanındadır; çalışma zamanında bağımlılık enjeksiyonuyla bağlanır.")
@@ -332,6 +336,9 @@ def test_focused_article_comparison_checks_original_article_and_independent_web_
         async def complete(self, request, *, cancel):
             if request.metadata["flow"] == "article_research":
                 return response(draft)
+            if request.metadata["flow"] == "research_scope_verification":
+                assert article_answer in request.prompt and web_answer in request.prompt
+                return response(json.dumps({"unanswered": ["An additional required detail"] if remaining_request else []}))
             assert request.metadata["flow"] == "evidence_verification"
             payload = json.loads(request.prompt)
             article_sources = [source for source in payload["sources"] if source["role"] == "article_claim"]
@@ -349,14 +356,14 @@ def test_focused_article_comparison_checks_original_article_and_independent_web_
             # Even an overconfident verifier cannot mark an article comparison complete without an article binding.
             web_id = verdicts[-1]["id"]
             article_ids = [verdicts[0]["id"]] if bind_article else [web_id]
-            return response(json.dumps({"answers_all_parts": True, "segments": verdicts,
+            return response(json.dumps({"answers_all_parts": aggregate_complete, "segments": verdicts,
                 "part_coverage": {"R1": article_ids, "R2": article_ids, "R3": [web_id]}}))
 
     monkeypatch.setattr(HttpFetcher, "fetch", fetch)
     result = asyncio.run(run_deep_research(context, None, model=Model(),
         web_tools=lambda guard: build_web_tools(guard, WebToolSettings(), search_provider=Search())))
 
-    assert result.outcome.status is (RunStatus.COMPLETED if bind_article else RunStatus.PARTIAL)
+    assert result.outcome.status is (RunStatus.COMPLETED if bind_article and not remaining_request else RunStatus.PARTIAL)
     assert (article_answer in result.outcome.report) is bind_article
     assert web_answer in result.outcome.report
     assert [citation.url for citation in result.outcome.citations] == [web_url]

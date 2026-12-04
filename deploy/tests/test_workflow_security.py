@@ -17,7 +17,7 @@ WORKFLOWS = ROOT / ".github/workflows"
 
 def workflow(name: str) -> dict:
     # BaseLoader preserves GitHub's `on` key and boolean input expressions.
-    return yaml.load((WORKFLOWS / name).read_text(), Loader=yaml.BaseLoader)
+    return yaml.load((WORKFLOWS / name).read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
 
 
 def condition_value(expression: str, *, requested: bool, ref: str) -> bool:
@@ -120,6 +120,23 @@ class WorkflowSecurityTests(unittest.TestCase):
             self.assertEqual(verify["env"][f"EXPECTED_{component}_ID"],
                              "${{ needs.build.outputs." + component.lower() + "_image_id }}")
 
+    def test_release_manifest_is_published_after_digest_image_verification(self):
+        steps = workflow("image-build.yml")["jobs"]["publish"]["steps"]
+        publisher_index, publisher = next((index, step) for index, step in enumerate(steps)
+                                          if step.get("id") == "publish_release")
+        artifact_index, artifact = next((index, step) for index, step in enumerate(steps)
+                                        if step.get("uses", "").startswith("actions/upload-artifact@"))
+        script = publisher["run"]
+        self.assertLess(script.index("docker push"), script.index("docker pull --platform linux/amd64"))
+        self.assertLess(script.index('[[ "$actual_id" == "$expected_id" ]]'), script.index("release-manifest.json"))
+        self.assertIn('os.environ["GITHUB_SHA"]', script)
+        for component in ("api", "agent", "web"):
+            self.assertEqual(publisher["env"][f"EXPECTED_{component.upper()}_ID"],
+                             "${{ needs.build.outputs." + component + "_image_id }}")
+        self.assertLess(publisher_index, artifact_index)
+        self.assertNotIn("if", artifact)
+        self.assertEqual(artifact["with"]["path"], "${{ runner.temp }}/release-manifest.json")
+
     def test_local_builder_cannot_publish_and_legacy_workflow_is_absent(self):
         self.assertFalse((WORKFLOWS / "ci-cd.yml").exists())
         script = (ROOT / "deploy/deploy-to-hub.ps1").read_text()
@@ -141,11 +158,23 @@ class WorkflowSecurityTests(unittest.TestCase):
             patterns = {line.strip() for line in dockerfile.with_name("Dockerfile.dockerignore").read_text().splitlines()
                         if line.strip() and not line.lstrip().startswith("#")}
             self.assertTrue({"**/private", "**/feature-prompts", "**/author-profile.local",
-                             "**/.agent_checkpoints", "**/*.env", "**/out"}.issubset(patterns))
+                             "**/.agent_checkpoints", "**/*.env", "**/.env.*", "**/out"}.issubset(patterns))
             self.assertFalse(any(pattern.startswith("!") for pattern in patterns))
         for job in workflow("ai-agent-ci.yml")["jobs"].values():
             for service in job.get("services", {}).values():
                 self.assertRegex(service["image"], r"@sha256:[0-9a-f]{64}$")
+
+    def test_apng_codec_build_uses_pinned_source_and_no_network_protocols(self):
+        media = ROOT / "docker/backend/build-apng-ffmpeg.sh"
+        self.assertTrue(media.is_file(), "APNG codec build must be reproducible")
+        script = media.read_text(encoding="utf-8")
+        for required in ("sha256sum", "--disable-network", "--disable-autodetect",
+                         "--disable-everything", "--enable-demuxer=apng",
+                         "--enable-protocol=file,pipe"):
+            self.assertIn(required, script)
+        dockerfile = (ROOT / "docker/backend/Dockerfile").read_text(encoding="utf-8")
+        self.assertIn("/usr/share/doc/blogapp-ffmpeg/build-apng-ffmpeg.sh", dockerfile)
+        self.assertIn("BLOGAPP_FFMPEG_PATH=/usr/local/bin/ffmpeg", dockerfile)
 
 
 if __name__ == "__main__":

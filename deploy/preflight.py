@@ -18,6 +18,36 @@ import sys
 from pathlib import Path, PurePosixPath
 
 
+RELEASE_COMPONENTS = {"api": "api", "ai-agent": "agent", "frontend": "web"}
+RELEASE_TAG_PATTERN = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,121}")
+IMAGE_DIGEST_PATTERN = re.compile(r"sha256:[0-9a-f]{64}")
+
+
+def validate_release_manifest(config: dict, manifest: object) -> list[str]:
+    """Compare rendered refs with the manifest from the reviewed publication run."""
+    if (not isinstance(manifest, dict) or type(manifest.get("schema_version")) is not int
+            or manifest["schema_version"] != 1):
+        return ["Release manifest must use schema version 1"]
+    revision = manifest.get("revision")
+    if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}", revision):
+        return ["Release manifest must identify the verified source revision"]
+    release_tag = manifest.get("release_tag")
+    images = manifest.get("images")
+    if (not isinstance(release_tag, str) or release_tag == "latest"
+            or not RELEASE_TAG_PATTERN.fullmatch(release_tag)
+            or not isinstance(images, dict) or set(images) != set(RELEASE_COMPONENTS.values())):
+        return ["Release manifest must contain a release tag and all three verified image references"]
+
+    services = config.get("services", {})
+    errors = []
+    for service, component in RELEASE_COMPONENTS.items():
+        configured = str(services.get(service, {}).get("image") or "")
+        image_tag = configured.partition("@")[0].rpartition(":")[2]
+        if configured != images[component] or image_tag != f"{component}-{release_tag}":
+            errors.append(f"{service} image must match the verified release manifest")
+    return errors
+
+
 def validate_proxy_boundary(config: dict) -> list[str]:
     errors = []
     services = config.get("services", {})
@@ -178,32 +208,49 @@ def validate_config(config: dict) -> list[str]:
     domain = str(services["nginx"].get("environment", {}).get("DOMAIN", ""))
     if not re.fullmatch(r"(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}", domain):
         errors.append("DOMAIN must be a public DNS name without scheme, path or port")
-    if not str(agent.get("AGENT_LLM_MODEL", "")).strip():
-        errors.append("AGENT_LLM_MODEL must be selected explicitly")
+    base_url = str(agent.get("AGENT_LLM_BASE_URL") or "").strip().rstrip("/")
+    uses_openai = base_url in {"", "https://api.openai.com/v1"}
+    if not uses_openai and not str(agent.get("AGENT_LLM_MODEL") or "").strip():
+        errors.append("AGENT_LLM_MODEL must be selected explicitly for an external LLM endpoint")
+    api_mode = str(agent.get("AGENT_LLM_API_MODE") or "").strip()
+    if api_mode and api_mode not in {"responses", "chat_completions"}:
+        errors.append("AGENT_LLM_API_MODE must be responses or chat_completions")
+    reasoning_effort = str(agent.get("AGENT_LLM_REASONING_EFFORT") or "").strip()
+    if reasoning_effort and reasoning_effort not in {"none", "minimal", "low", "medium", "high", "xhigh", "max"}:
+        errors.append("AGENT_LLM_REASONING_EFFORT must use a supported effort value")
     if agent.get("AGENT_EMBEDDING_MODEL") != "text-embedding-3-small" or str(agent.get("AGENT_EMBEDDING_DIMENSIONS")) != "1536":
         errors.append("Embedding model must be text-embedding-3-small with 1536 dimensions")
-    embedding_key = str(agent.get("AGENT_EMBEDDING_API_KEY") or "")
+    embedding_key = str(agent.get("AGENT_EMBEDDING_API_KEY") or "").strip()
+    embedding_url = str(agent.get("AGENT_EMBEDDING_BASE_URL") or "").strip().rstrip("/")
+    uses_openai_embeddings = embedding_url in {"", "https://api.openai.com/v1"}
     if embedding_key and (len(embedding_key) < 16 or re.search(r"change.?me|placeholder|your[-_ ]", embedding_key, re.I)):
         errors.append("AGENT_EMBEDDING_API_KEY must be a valid secret when supplied")
-    if not embedding_key and str(agent.get("AGENT_LLM_BASE_URL", "")).rstrip("/") != "https://api.openai.com/v1":
-        errors.append("A non-OpenAI LLM endpoint requires a separate OpenAI AGENT_EMBEDDING_API_KEY")
+    if not embedding_key and (not uses_openai or not uses_openai_embeddings):
+        errors.append("A custom generation or embedding endpoint requires AGENT_EMBEDDING_API_KEY")
     if agent.get("AGENT_CONTENT_BASE_URL") != "http://api:8080/api/v1":
         errors.append("Agent internal content URL must target the API service")
     if agent.get("AGENT_CONTENT_SERVICE_KEY") != api.get("AgentService__InternalApiKey"):
         errors.append("Agent and API internal authentication keys must match")
     if str(agent.get("AGENT_TOPOLOGY_DECLARE", "")).lower() not in ("false", "0"):
         errors.append("The production worker must not declare broker topology")
-    tags = []
-    for name, prefix in (("api", "api-"), ("frontend", "web-"), ("ai-agent", "agent-")):
+    releases = set()
+    for name, component in RELEASE_COMPONENTS.items():
         image = str(services[name].get("image", ""))
-        repository, _, tag = image.rpartition(":")
-        if not repository or not tag.startswith(prefix) or tag[len(prefix):] in ("", "latest"):
-            errors.append(f"{name} image must have a release-specific {prefix} tag")
-        tags.append((repository, tag[len(prefix):]))
-    if len(set(tags)) != 1:
+        tagged_image, _, digest = image.partition("@")
+        repository, _, component_tag = tagged_image.rpartition(":")
+        prefix = f"{component}-"
+        release_tag = component_tag.removeprefix(prefix)
+        if (not repository or not component_tag.startswith(prefix) or release_tag == "latest"
+                or not RELEASE_TAG_PATTERN.fullmatch(release_tag) or not IMAGE_DIGEST_PATTERN.fullmatch(digest)):
+            errors.append(f"{name} image must use a release-specific {prefix} tag and a SHA-256 registry digest")
+        else:
+            releases.add((repository, release_tag))
+    if len(releases) > 1:
         errors.append("API, frontend and worker images must use the same repository and release tag")
     if services["agent-migrate"].get("image") != services["ai-agent"].get("image"):
         errors.append("Migrations and worker must use the same image")
+    if services["rabbitmq-definitions"].get("image") != services["ai-agent"].get("image"):
+        errors.append("RabbitMQ role bootstrap and worker must use the same image")
     _, mount_errors = profile_mount(config)
     errors.extend(mount_errors)
     errors.extend(validate_proxy_boundary(config))
@@ -214,6 +261,12 @@ def validate_host(config: dict) -> list[str]:
     errors = []
     if not sys.platform.startswith("linux"):
         return ["Production host preflight must run on Linux; use --config-only for static validation"]
+    try:
+        manifest = json.loads(Path(__file__).with_name("release-manifest.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        errors.append("Install release-manifest.json from the verified publication run beside deploy.sh")
+    else:
+        errors.extend(validate_release_manifest(config, manifest))
     memory = {}
     for line in Path("/proc/meminfo").read_text().splitlines():
         key, value = line.split(":", 1)

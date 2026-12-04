@@ -30,7 +30,8 @@ proxy can start when the agent profile is inactive.
 ## Runtime behavior
 
 - OpenAI `text-embedding-3-small` always supplies real 1536-dimensional embeddings.
-- The LLM is external and selected through `AGENT_LLM_MODEL`; there is no mock mode.
+- `AGENT_LLM_API_KEY` authenticates the OpenAI worker. The default generation model
+  is `gpt-6-luna` through Responses. Use `AGENT_LLM_MODEL` to select another model.
 - Agent state and real embeddings are persisted in the existing PostgreSQL database
   under the Python-owned `agent` schema. A separate vector database is unnecessary.
 - API, web and worker images share one explicit `RELEASE_TAG`, including migration

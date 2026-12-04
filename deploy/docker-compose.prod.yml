@@ -16,6 +16,8 @@ x-agent-db: &agent-db
   AGENT_DB_POOL_MIN: "1"
   AGENT_DB_POOL_MAX: "3"
 
+x-agent-image: &agent-image "${IMAGE_REPOSITORY:?IMAGE_REPOSITORY is required}:agent-${RELEASE_TAG:?RELEASE_TAG is required}@${AGENT_IMAGE_DIGEST:?AGENT_IMAGE_DIGEST is required}"
+
 services:
   edge-config:
     image: python:3.13-slim@sha256:d98cc29d3266e535dd9da1099688d9cb3ca4753813571e071763d17725460962
@@ -33,7 +35,7 @@ services:
 
   # No provider calls; create salted password hashes for isolated broker roles.
   rabbitmq-definitions:
-    image: "${IMAGE_REPOSITORY:?IMAGE_REPOSITORY is required}:agent-${RELEASE_TAG:?RELEASE_TAG is required}"
+    image: *agent-image
     user: "0:0"
     command: ["python", "/bootstrap/rabbitmq-definitions.py"]
     environment:
@@ -115,7 +117,7 @@ services:
     logging: *logging
 
   agent-migrate:
-    image: "${IMAGE_REPOSITORY:?IMAGE_REPOSITORY is required}:agent-${RELEASE_TAG:?RELEASE_TAG is required}"
+    image: *agent-image
     command: ["python", "-m", "alembic", "-c", "migrations/alembic.ini", "upgrade", "head"]
     environment: *agent-db
     depends_on:
@@ -127,7 +129,7 @@ services:
     logging: *logging
 
   api:
-    image: "${IMAGE_REPOSITORY:?IMAGE_REPOSITORY is required}:api-${RELEASE_TAG:?RELEASE_TAG is required}"
+    image: "${IMAGE_REPOSITORY:?IMAGE_REPOSITORY is required}:api-${RELEASE_TAG:?RELEASE_TAG is required}@${API_IMAGE_DIGEST:?API_IMAGE_DIGEST is required}"
     networks:
       default: {}
       proxy-api:
@@ -204,7 +206,7 @@ services:
     logging: *logging
 
   ai-agent:
-    image: "${IMAGE_REPOSITORY:?IMAGE_REPOSITORY is required}:agent-${RELEASE_TAG:?RELEASE_TAG is required}"
+    image: *agent-image
     init: true
     environment:
       <<: *agent-db
@@ -218,7 +220,9 @@ services:
       AGENT_TOPOLOGY_DECLARE: "false"
       AGENT_LLM_API_KEY: "${AGENT_LLM_API_KEY:?AGENT_LLM_API_KEY is required}"
       AGENT_LLM_BASE_URL: "${AGENT_LLM_BASE_URL:-https://api.openai.com/v1}"
-      AGENT_LLM_MODEL: "${AGENT_LLM_MODEL:?AGENT_LLM_MODEL is required}"
+      AGENT_LLM_MODEL: "${AGENT_LLM_MODEL:-}"
+      AGENT_LLM_API_MODE: "${AGENT_LLM_API_MODE:-}"
+      AGENT_LLM_REASONING_EFFORT: "${AGENT_LLM_REASONING_EFFORT:-}"
       AGENT_LLM_OUTPUT_TOKEN_PARAMETER: "${AGENT_LLM_OUTPUT_TOKEN_PARAMETER:-max_tokens}"
       AGENT_LLM_SUPPORTS_TEMPERATURE: "${AGENT_LLM_SUPPORTS_TEMPERATURE:-true}"
       AGENT_LLM_STREAM_USAGE: "${AGENT_LLM_STREAM_USAGE:-true}"
@@ -270,7 +274,7 @@ services:
     logging: *logging
 
   frontend:
-    image: "${IMAGE_REPOSITORY:?IMAGE_REPOSITORY is required}:web-${RELEASE_TAG:?RELEASE_TAG is required}"
+    image: "${IMAGE_REPOSITORY:?IMAGE_REPOSITORY is required}:web-${RELEASE_TAG:?RELEASE_TAG is required}@${WEB_IMAGE_DIGEST:?WEB_IMAGE_DIGEST is required}"
     networks: [default, proxy-web]
     environment:
       NODE_ENV: production

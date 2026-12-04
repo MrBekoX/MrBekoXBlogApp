@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 using BlogApp.Core.Application.Common.AuthorProfile;
 using BlogApp.Core.Application.Common.Interfaces.Data;
@@ -71,7 +72,8 @@ public sealed record AgentRunResultContext(
     Guid RunId,
     Guid? ArticleId,
     string? ResultJson,
-    string? ContextSnapshotJson = null);
+    string? ContextSnapshotJson = null,
+    string? ArticleContentHash = null);
 
 /// <summary>Profil kaynağı ve wire anahtarı opsiyoneldir: verilmezse profil "kullanılamaz" ve
 /// v2 anahtarı kapalı sayılır (fail-closed; v1 makale davranışı birebir korunur).</summary>
@@ -85,7 +87,7 @@ public sealed class AgentResultPresentationGuard(
         var run = await dbContext.AgentRuns
             .AsNoTracking()
             .Where(r => r.Id == runId)
-            .Select(r => new AgentRunResultContext(r.Id, r.ArticleId, r.ResultJson, r.ContextSnapshotJson))
+            .Select(r => new AgentRunResultContext(r.Id, r.ArticleId, r.ResultJson, r.ContextSnapshotJson, r.ArticleContentHash))
             .FirstOrDefaultAsync(cancellationToken);
 
         if (run is null)
@@ -103,9 +105,10 @@ public sealed class AgentResultPresentationGuard(
 
     public async Task<AgentResultPresentation> CheckAsync(AgentRunResultContext result, CancellationToken cancellationToken = default)
     {
+        var facts = AgentResultFacts.Parse(result.ResultJson);
         var decision = AgentProfilePresentationPolicy.Evaluate(
             AgentRunWireContext.Parse(result.ContextSnapshotJson),
-            AgentResultFacts.Parse(result.ResultJson),
+            facts,
             profileSource?.GetCurrent().ActiveSnapshot,
             wireOptions?.Value.Enabled ?? false);
 
@@ -121,7 +124,7 @@ public sealed class AgentResultPresentationGuard(
             };
         }
 
-        var referenced = CollectArticleReferences(result, includeContextArticle: !decision.ExcludeContextArticle);
+        var referenced = CollectArticleReferences(result, facts, includeContextArticle: !decision.ExcludeContextArticle);
 
         if (referenced.Count == 0)
         {
@@ -134,30 +137,42 @@ public sealed class AgentResultPresentationGuard(
             };
         }
 
-        // IgnoreQueryFilters: soft-delete filter'ı atlanır — silinmiş makale "erişim yok"
-        // kararı üretir; filtreli sorgu onu bulamaz ve silinmiş içeriğe dayanan sonuç
-        // yanlışlıkla sunulabilirdi.
-        var referencedIds = referenced.Distinct().ToList();
+        var referencedIds = referenced.Select(reference => reference.Id).Distinct().ToList();
+        // Current runs use the publication revision. Read article bodies only for
+        // historical runs that retained a content hash but no revision.
+        var hashCheckIds = referenced
+            .Where(reference => reference.Revision is null && reference.ContentHash is not null)
+            .Select(reference => reference.Id).Distinct().ToList();
         var states = await dbContext.Posts
             .IgnoreQueryFilters()
             .AsNoTracking()
             .Where(p => referencedIds.Contains(p.Id))
-            .Select(p => new { p.Id, p.IsDeleted, p.Status })
-            .ToDictionaryAsync(p => p.Id, p => (p.IsDeleted, p.Status), cancellationToken);
+            .Select(p => new
+            {
+                p.Id,
+                p.IsDeleted,
+                p.Status,
+                p.ContentRevision,
+                Content = !p.IsDeleted && p.Status == PostStatus.Published && hashCheckIds.Contains(p.Id)
+                    ? p.Content
+                    : null,
+            })
+            .ToDictionaryAsync(p => p.Id, cancellationToken);
 
         var available = new List<Guid>();
         var unavailable = new List<Guid>();
-        foreach (var id in referencedIds)
+        foreach (var article in referenced.GroupBy(reference => reference.Id))
         {
-            if (states.TryGetValue(id, out var state)
+            if (states.TryGetValue(article.Key, out var state)
                 && !state.IsDeleted
-                && state.Status == PostStatus.Published)
+                && state.Status == PostStatus.Published
+                && article.All(reference => reference.Matches(state.ContentRevision, state.Content)))
             {
-                available.Add(id);
+                available.Add(article.Key);
             }
             else
             {
-                unavailable.Add(id);
+                unavailable.Add(article.Key);
             }
         }
 
@@ -170,51 +185,64 @@ public sealed class AgentResultPresentationGuard(
         };
     }
 
-    /// <summary>Sonucun makale kaynaklı referanslarını toplar: B5 terminal snapshot'ındaki
-    /// citations (kind=article) + run bağlam makalesi (bağlam da "makale kaynaklı"dır; yalnız
-    /// doğrulanmış profil sonucunda dışarıda kalır). Bozuk/eksik snapshot'ta bağlam makalesi yine
-    /// denetlenir; snapshot JSON'u asla sunuma dahil edilmez.</summary>
-    private static List<Guid> CollectArticleReferences(AgentRunResultContext result, bool includeContextArticle)
+    private sealed record ArticleReference(Guid Id, long? Revision, string? ContentHash = null)
     {
-        var ids = new List<Guid>();
+        public bool Matches(long currentRevision, string? currentContent) =>
+            Revision is { } revision
+                ? revision == currentRevision
+                : ContentHash is not null && currentContent is not null
+                    && string.Equals(ContentHash, AgentArticleContentHash.Compute(currentContent), StringComparison.Ordinal);
+    }
+
+    private static List<ArticleReference> CollectArticleReferences(
+        AgentRunResultContext result, AgentResultFacts facts, bool includeContextArticle)
+    {
+        var references = new List<ArticleReference>();
         if (includeContextArticle && result.ArticleId is { } contextArticle)
         {
-            ids.Add(contextArticle);
+            references.Add(ReadContextArticleReference(result, contextArticle));
         }
-
-        if (string.IsNullOrWhiteSpace(result.ResultJson))
+        foreach (var citation in facts.Citations)
         {
-            return ids;
+            if (citation.Kind == "article" && Guid.TryParse(citation.ArticleId, out var articleId))
+            {
+                references.Add(new ArticleReference(articleId, citation.ArticleRevision));
+            }
         }
+        return references;
+    }
 
+    private static ArticleReference ReadContextArticleReference(AgentRunResultContext result, Guid articleId)
+    {
+        var contentHash = result.ArticleContentHash;
         try
         {
-            using var document = JsonDocument.Parse(result.ResultJson);
-            if (document.RootElement.ValueKind == JsonValueKind.Object
-                && document.RootElement.TryGetProperty("citations", out var citations)
-                && citations.ValueKind == JsonValueKind.Array)
+            if (!string.IsNullOrWhiteSpace(result.ContextSnapshotJson))
             {
-                foreach (var citation in citations.EnumerateArray())
+                using var document = JsonDocument.Parse(result.ContextSnapshotJson);
+                var root = document.RootElement;
+                if (root.ValueKind == JsonValueKind.Object)
                 {
-                    if (citation.ValueKind != JsonValueKind.Object
-                        || !citation.TryGetProperty("kind", out var kind)
-                        || kind.GetString() != "article"
-                        || !citation.TryGetProperty("article_id", out var articleId)
-                        || !Guid.TryParse(articleId.GetString(), out var parsed))
+                    if (root.TryGetProperty("article_revision", out var pinnedRevision)
+                        && pinnedRevision.ValueKind == JsonValueKind.String
+                        && long.TryParse(pinnedRevision.GetString(), NumberStyles.None, CultureInfo.InvariantCulture,
+                            out var revision))
                     {
-                        continue;
+                        return new ArticleReference(articleId, revision);
                     }
-
-                    ids.Add(parsed);
+                    if (contentHash is null && root.TryGetProperty("content_hash", out var pinnedHash)
+                        && pinnedHash.ValueKind == JsonValueKind.String)
+                    {
+                        contentHash = pinnedHash.GetString();
+                    }
                 }
             }
         }
         catch (JsonException)
         {
-            // Bozuk snapshot: bağlam makalesi denetimiyle sınırlı kalır; sonuç snapshot'ı
-            // kendisi B10 sunumunda ayrıca doğrulanır.
+            // A historical row can still prove its published body through the
+            // separately persisted hash. Missing pins fail the match.
         }
-
-        return ids;
+        return new ArticleReference(articleId, Revision: null, ContentHash: contentHash);
     }
 }

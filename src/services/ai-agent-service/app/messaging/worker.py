@@ -69,7 +69,8 @@ import asyncio
 import logging
 import re
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
@@ -165,6 +166,26 @@ logger = logging.getLogger(__name__)
 
 #: Recovery sınırını aşan işlerin kapatma kodu (fail_expired_jobs_beyond_attempts).
 WORKER_ERROR_CODE = "provider_error"
+
+
+@asynccontextmanager
+async def _job_execution_window(deadline_at: datetime | None) -> AsyncIterator[None]:
+    """Bound an execution phase by the original, persisted job deadline."""
+    remaining = None if deadline_at is None else (deadline_at - datetime.now(timezone.utc)).total_seconds()
+    if remaining is None or remaining > 0:
+        timeout = asyncio.timeout(remaining)
+        try:
+            async with timeout:
+                yield
+        except TimeoutError:
+            if not timeout.expired():
+                raise
+        # A graph may handle task cancellation and return a cancelled outcome.
+        # The worker's own timer still identifies that interruption as a timeout.
+        stop_at = timeout.when()
+        if not timeout.expired() and (stop_at is None or asyncio.get_running_loop().time() < stop_at):
+            return
+    raise PortError(AgentErrorCode.TIMEOUT, "İşin kabul anındaki süre sınırı doldu.", port="worker")
 
 
 class WorkerAborted(Exception):
@@ -754,6 +775,8 @@ class ExecutionWorker:
         cancel = _WorkerCancel()
         watch.start(cancel)
         released = False
+        context: ExecutionContext | None = None
+        route_state: dict[str, Any] = {"intent": None}
 
         async def _release() -> None:
             nonlocal released
@@ -799,8 +822,6 @@ class ExecutionWorker:
                 # Açık who_am_i: koruma rota kararından ÖNCE açılır.
                 profile_guard=is_profile_bound(context, None),
             )
-            route_state: dict[str, Any] = {"intent": None}
-
             # A8: checkpoint varsa DEVAM (rota kararı checkpoint'ten okunur).
             # W6 F3: sürücüden gelen collab_input/validated_result devam
             # girdisi checkpoint devamına AKTARILIR — aksi halde agent.action.result
@@ -820,15 +841,16 @@ class ExecutionWorker:
 
             if outcome is None:
                 # Taze yürütme: hazırlık + rota (router kararı çekirdekte üretilir).
-                prepared: PreparedRun = await prepare_and_route(
-                    context,
-                    router_model=self._deps.router_model,
-                    progress=sink,
-                    cancel=cancel,
-                    checkpoint=self._checkpoint_for(claimed),
-                    execution_id=stable_execution_id(run_id),
-                    profile_identity=self._profile_identity(context),
-                )
+                async with _job_execution_window(claimed.deadline_at):
+                    prepared: PreparedRun = await prepare_and_route(
+                        context,
+                        router_model=self._deps.router_model,
+                        progress=sink,
+                        cancel=cancel,
+                        checkpoint=self._checkpoint_for(claimed),
+                        execution_id=stable_execution_id(run_id),
+                        profile_identity=self._profile_identity(context),
+                    )
                 route_state["intent"] = prepared.route.intent
                 if is_profile_bound(prepared.context, prepared.route.intent):
                     # AUTO→PROFILE dahil: koruma rota kararından hemen sonra açılır.
@@ -862,17 +884,17 @@ class ExecutionWorker:
 
                 # v2: rota kararı backend'e doğrulanabilir biçimde bildirilir
                 # (etkin niyet + planlanan kapsam + pinlenmiş snapshot).
-                await self._publish_mode_selected(claimed, prepared, guarded=sink.profile_guard)
-
-                outcome = await self._execute_prepared(
-                    claimed,
-                    prepared=prepared,
-                    metered=metered,
-                    sink=sink,
-                    cancel=cancel,
-                    collab_input=collab_input,
-                    validated_result=validated_result,
-                )
+                async with _job_execution_window(claimed.deadline_at):
+                    await self._publish_mode_selected(claimed, prepared, guarded=sink.profile_guard)
+                    outcome = await self._execute_prepared(
+                        claimed,
+                        prepared=prepared,
+                        metered=metered,
+                        sink=sink,
+                        cancel=cancel,
+                        collab_input=collab_input,
+                        validated_result=validated_result,
+                    )
 
             # Lease bu yürütme sırasında kaybedildiyse SONUÇ NE OLURSA OLSUN
             # yazılmaz: iş yeni denemenin; terminal onun hakkıdır.
@@ -889,18 +911,20 @@ class ExecutionWorker:
                 run_intent=outcome.run_intent or route_state["intent"],
             )
         except PortError as error:
+            if watch.lost:
+                raise WorkerAborted(
+                    "aborted_lease_lost", "lease kaybedildi; terminal yazılmaz"
+                ) from None
             if error.code is AgentErrorCode.CANCELLED:
-                if watch.lost:
-                    raise WorkerAborted(
-                        "aborted_lease_lost", "lease kaybedildi; terminal yazılmaz"
-                    ) from None
                 await _release()
                 raise WorkerAborted(
                     "aborted_cancel", "iptal sinyali; terminal 'cancelled' B7'ye ait"
                 ) from None
             # Kalıcı yürütme hatası: terminal failed (guard'lı; iş hâlâ bizimse).
             return await self._fail_now(
-                claimed, error_code=error.code, error_message=error.message
+                claimed, error_code=error.code, error_message=error.message,
+                run_intent=route_state["intent"],
+                profile_snapshot=context.profile_snapshot if context is not None else None,
             )
         finally:
             await watch.stop()
@@ -1076,30 +1100,30 @@ class ExecutionWorker:
 
         budget = self._budget_for(stored.context, claimed.fencing_token)
         with embedding_budget_scope(stored.context.run_id, budget):
-            outcome = await resume(
-                ResumeRequest(
-                    run_id=claimed.run_id,
-                    execution_id=execution_id,
-                    deadline_seconds=remaining,
-                    collab_input=collab_input,
-                    validated_result=validated_result,
-                ),
-                checkpoint=checkpoint,
-                model=metered,
-                retriever=self._deps.retriever,
-                content=self._deps.content,
-                budget=budget,
-                progress=sink,
-                cancel=cancel,
-                # Profil run'ına dış kaynak kapasitesi port düzeyinde verilmez (K5).
-                web_tools=None if sink.profile_guard else self._deps.web_tools,
-                profile_repository=self._deps.profile_repository,
-                project_repository=self._deps.project_repository,
-                article_catalog=self._deps.article_catalog,
-                profile_knowledge=self._deps.profile_knowledge,
-                profile_retriever=self._deps.profile_retriever,
-            )
-        return outcome
+            async with _job_execution_window(claimed.deadline_at):
+                return await resume(
+                    ResumeRequest(
+                        run_id=claimed.run_id,
+                        execution_id=execution_id,
+                        deadline_seconds=remaining,
+                        collab_input=collab_input,
+                        validated_result=validated_result,
+                    ),
+                    checkpoint=checkpoint,
+                    model=metered,
+                    retriever=self._deps.retriever,
+                    content=self._deps.content,
+                    budget=budget,
+                    progress=sink,
+                    cancel=cancel,
+                    # Profil run'ına dış kaynak kapasitesi port düzeyinde verilmez (K5).
+                    web_tools=None if sink.profile_guard else self._deps.web_tools,
+                    profile_repository=self._deps.profile_repository,
+                    project_repository=self._deps.project_repository,
+                    article_catalog=self._deps.article_catalog,
+                    profile_knowledge=self._deps.profile_knowledge,
+                    profile_retriever=self._deps.profile_retriever,
+                )
 
     async def _execute_prepared(
         self,

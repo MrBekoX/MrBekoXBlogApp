@@ -11,6 +11,19 @@ module = importlib.util.module_from_spec(spec)
 assert spec.loader
 spec.loader.exec_module(module)
 
+API_IMAGE = "registry/blog:api-1234567@sha256:" + "a" * 64
+AGENT_IMAGE = "registry/blog:agent-1234567@sha256:" + "b" * 64
+WEB_IMAGE = "registry/blog:web-1234567@sha256:" + "c" * 64
+
+
+def release_manifest() -> dict:
+    return {
+        "schema_version": 1,
+        "revision": "d" * 40,
+        "release_tag": "1234567",
+        "images": {"api": API_IMAGE, "agent": AGENT_IMAGE, "web": WEB_IMAGE},
+    }
+
 
 def release_config() -> dict:
     config = {"services": {
@@ -18,20 +31,20 @@ def release_config() -> dict:
                                         "POSTGRES_PASSWORD": "p" * 48}},
         "redis": {"environment": {"REDISCLI_AUTH": "r" * 48}},
         "rabbitmq": {},
-        "rabbitmq-definitions": {"environment": {"RABBITMQ_BACKEND_PASSWORD": "b" * 48,
+        "rabbitmq-definitions": {"image": AGENT_IMAGE, "environment": {"RABBITMQ_BACKEND_PASSWORD": "b" * 48,
                                                       "RABBITMQ_AGENT_PASSWORD": "a" * 48,
                                                       "RABBITMQ_DECLARER_PASSWORD": "d" * 48}},
-        "agent-migrate": {"image": "registry/blog:agent-1234567"},
-        "api": {"image": "registry/blog:api-1234567", "environment": {
+        "agent-migrate": {"image": AGENT_IMAGE},
+        "api": {"image": API_IMAGE, "environment": {
             "JwtSettings__Secret": "j" * 64, "AdminUser__Password": "admin-real-secret-123",
             "AdminUser__Email": "admin@blog.test", "AgentService__InternalApiKey": "i" * 48}},
-        "ai-agent": {"image": "registry/blog:agent-1234567", "environment": {
+        "ai-agent": {"image": AGENT_IMAGE, "environment": {
             "AGENT_LLM_API_KEY": "sk-local-validation-key", "AGENT_LLM_MODEL": "selected-model",
             "AGENT_LLM_BASE_URL": "https://api.openai.com/v1", "AGENT_EMBEDDING_API_KEY": "",
             "AGENT_EMBEDDING_MODEL": "text-embedding-3-small", "AGENT_EMBEDDING_DIMENSIONS": "1536",
             "AGENT_CONTENT_BASE_URL": "http://api:8080/api/v1", "AGENT_CONTENT_SERVICE_KEY": "i" * 48,
             "AGENT_TOPOLOGY_DECLARE": "false"}},
-        "frontend": {"image": "registry/blog:web-1234567"},
+        "frontend": {"image": WEB_IMAGE},
         "nginx": {"environment": {"DOMAIN": "blog.test"},
                   "networks": {"proxy-api": {"ipv4_address": "172.30.250.2"}, "proxy-web": {}},
                   "volumes": [{"type": "volume", "source": "edge", "target": "/etc/nginx/trusted", "read_only": True}]},
@@ -54,6 +67,32 @@ class PreflightTests(unittest.TestCase):
     def test_complete_release_passes(self):
         self.assertEqual([], module.validate_config(release_config()))
 
+    def test_release_manifest_must_match_each_configured_component(self):
+        config = release_config()
+        manifest = release_manifest()
+        self.assertEqual([], module.validate_release_manifest(config, manifest))
+        config["services"]["frontend"]["image"] = WEB_IMAGE.replace("c" * 64, "e" * 64)
+        errors = module.validate_release_manifest(config, manifest)
+        self.assertTrue(any("frontend" in error for error in errors))
+        self.assertNotIn("e" * 64, " ".join(errors))
+
+    def test_manifest_requires_release_identity_and_exact_component_set(self):
+        config = release_config()
+        for change in ({"schema_version": 2}, {"revision": "unreviewed"}, {"revision": 10**39},
+                       {"release_tag": "wrong-release"},
+                       {"images": {"api": API_IMAGE, "web": WEB_IMAGE}}, {"images": []}):
+            with self.subTest(fields=tuple(change)):
+                self.assertTrue(module.validate_release_manifest(config, {**release_manifest(), **change}))
+
+    def test_production_images_reject_tag_only_and_mixed_release_sources(self):
+        for bad_image in (API_IMAGE.split("@", 1)[0], API_IMAGE[:-1],
+                          API_IMAGE.replace("api-1234567", "api-7654321"),
+                          API_IMAGE.replace("registry/blog", "different-registry/blog")):
+            with self.subTest(image=bad_image):
+                config = release_config()
+                config["services"]["api"]["image"] = bad_image
+                self.assertTrue(module.validate_config(config))
+
     def test_missing_and_placeholder_credentials_fail_without_echoing_secret(self):
         for invalid in ("", "CHANGE_ME_" + "private" * 20, "your-production-password"):
             config = release_config()
@@ -71,8 +110,38 @@ class PreflightTests(unittest.TestCase):
         env["AGENT_EMBEDDING_API_KEY"] = "sk-openai-key-for-validation"
         self.assertEqual([], module.validate_config(config))
 
+    def test_external_embedding_endpoint_requires_an_explicit_embedding_key(self):
+        config = release_config()
+        env = config["services"]["ai-agent"]["environment"]
+        env["AGENT_EMBEDDING_BASE_URL"] = "https://embeddings.example/v1"
+        errors = module.validate_config(config)
+        self.assertTrue(any("AGENT_EMBEDDING_API_KEY" in error for error in errors))
+        self.assertNotIn(env["AGENT_LLM_API_KEY"], " ".join(errors))
+        env["AGENT_EMBEDDING_API_KEY"] = "separate-embedding-test-secret"
+        self.assertEqual([], module.validate_config(config))
+
+    def test_blank_model_defaults_only_at_the_official_openai_endpoint(self):
+        config = release_config()
+        env = config["services"]["ai-agent"]["environment"]
+        env["AGENT_LLM_MODEL"] = ""
+        self.assertEqual([], module.validate_config(config))
+        env["AGENT_LLM_BASE_URL"] = "https://another-provider.test/v1"
+        env["AGENT_EMBEDDING_API_KEY"] = "sk-openai-key-for-validation"
+        self.assertTrue(any("AGENT_LLM_MODEL" in error for error in module.validate_config(config)))
+
+    def test_invalid_model_transport_settings_fail_without_echoing_values(self):
+        for field in ("AGENT_LLM_API_MODE", "AGENT_LLM_REASONING_EFFORT"):
+            with self.subTest(field=field):
+                config = release_config()
+                env = config["services"]["ai-agent"]["environment"]
+                env["AGENT_LLM_API_MODE"] = "responses"
+                env[field] = "private-invalid-setting"
+                errors = " ".join(module.validate_config(config))
+                self.assertIn(field, errors)
+                self.assertNotIn("private-invalid-setting", errors)
+
     def test_release_and_migration_drift_fail(self):
-        for service in ("api", "frontend", "ai-agent", "agent-migrate"):
+        for service in ("api", "frontend", "ai-agent", "agent-migrate", "rabbitmq-definitions"):
             config = release_config()
             config["services"][service]["image"] += "-different-release"
             self.assertTrue(module.validate_config(config), service)

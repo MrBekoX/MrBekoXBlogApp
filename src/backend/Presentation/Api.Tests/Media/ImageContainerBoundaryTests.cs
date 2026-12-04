@@ -2,9 +2,8 @@ using System.Buffers.Binary;
 using System.Reflection;
 using BlogApp.Core.Domain.Exceptions;
 using BlogApp.Infrastructure.Services;
-using SixLabors.ImageSharp;
-using SixLabors.ImageSharp.PixelFormats;
 using Xunit;
+using static BlogApp.Presentation.Api.Tests.Media.MediaWireFixtures;
 
 namespace BlogApp.Presentation.Api.Tests.Media;
 
@@ -13,15 +12,9 @@ public sealed class ImageContainerBoundaryTests
     [Fact]
     public void PngIccEnvelopes_AreRemovedBeforeAnyProfileDecompression()
     {
-        using var image = new Image<Rgba32>(2, 2, new Rgba32(10, 20, 30, 90));
-        using var original = new MemoryStream();
-        image.SaveAsPng(original);
-        var png = original.ToArray();
+        var png = Png(2, 2, [10, 20, 30, 90]);
         byte[] opaqueProfileData = [112, 0, 0, 1, 2, 3];
-        var chunk = new byte[12 + opaqueProfileData.Length];
-        BinaryPrimitives.WriteUInt32BigEndian(chunk, (uint)opaqueProfileData.Length);
-        "iCCP"u8.CopyTo(chunk.AsSpan(4));
-        opaqueProfileData.CopyTo(chunk, 8);
+        var chunk = PngChunk("iCCP", opaqueProfileData);
 
         using var input = new MemoryStream();
         input.Write(png.AsSpan(0, png.Length - 12));
@@ -35,12 +28,12 @@ public sealed class ImageContainerBoundaryTests
         Assert.Equal(1, policy.GetMethod("CountPngFrames", BindingFlags.NonPublic | BindingFlags.Static)!
             .Invoke(null, [input, CancellationToken.None]));
         policy.GetMethod("RemovePngIccChunks", BindingFlags.NonPublic | BindingFlags.Static)!
-            .Invoke(null, [input, CancellationToken.None]);
+            .Invoke(null, [input, CancellationToken.None, false]);
 
-        Assert.Equal(png, input.ToArray());
-        using var decoded = Image.Load<Rgba32>(input);
-        Assert.Equal(new Rgba32(10, 20, 30, 90), decoded[0, 0]);
-        Assert.Null(decoded.Metadata.IccProfile);
+        var normalized = input.ToArray();
+        Assert.Equal(png, normalized);
+        Assert.Equal(new ushort[] { 10, 20, 30, 90 }, ReadFirstPngPixel(normalized, expectedDepth: 8));
+        Assert.DoesNotContain(PngChunks(normalized), chunk => chunk.Type == "iCCP");
     }
 
     [Theory]
@@ -49,10 +42,7 @@ public sealed class ImageContainerBoundaryTests
     [InlineData((byte)255)]
     public void PngEnvelope_RejectsNonLetterChunkTypesBeforeDecoderResynchronization(byte invalidType)
     {
-        using var image = new Image<Rgba32>(2, 2);
-        using var encoded = new MemoryStream();
-        image.SaveAsPng(encoded);
-        var png = encoded.ToArray();
+        var png = Png(2, 2, [0, 0, 0, 255]);
 
         // Insert a bounded envelope before IEND. Its type is invalid even when
         // its opaque payload happens to contain familiar frame-control names.

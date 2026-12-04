@@ -303,8 +303,8 @@ def counter_points(server, name):
     return result
 
 
-async def guarded_chat(*, model_cap=2, token_cap=256, token_estimate=64, first_failure="429"):
-    from agent_core.adapters.config import LlmProviderSettings
+async def guarded_chat(*, model_cap=2, token_cap=256, token_estimate=64, first_failure="429", compatible=False):
+    from agent_core.adapters.config import DEFAULT_LLM_BASE_URL, LlmProviderSettings
     from agent_core.adapters.openai_provider import OpenAiModelProvider
     from agent_core.budget.guard import BudgetGuard, CallResult
     from agent_core.budget.policy import BudgetPolicy
@@ -329,7 +329,9 @@ async def guarded_chat(*, model_cap=2, token_cap=256, token_estimate=64, first_f
     policy = BudgetPolicy(max_model_calls=model_cap, max_total_tokens=token_cap, max_attempts_per_action=2)
     guard = BudgetGuard(PolicyBudgetStore(policy), policy, "public-retry-test")
     async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
-        provider = OpenAiModelProvider(LlmProviderSettings(api_key="test-only-never-sent", model="test-model"), client=client)
+        base_url = "https://compatible.test/v1" if compatible else DEFAULT_LLM_BASE_URL
+        provider = OpenAiModelProvider(LlmProviderSettings(api_key="test-only-never-sent", model="test-model",
+                                                            base_url=base_url), client=client)
         request = ModelRequest(prompt="Public transport fixture", max_output_tokens=8)
         async def call(_attempt):
             response = await provider.complete(request)
@@ -364,7 +366,9 @@ def test_retry_admission_denial_does_not_count_a_callback_that_never_started(den
     with collector() as (server, endpoint):
         runtime = configure_telemetry({"AGENT_OTEL_ENDPOINT": endpoint})
         try:
-            options = {"model_cap": 1} if denial == "model" else {"token_cap": 64, "first_failure": "timeout"}
+            options = {"model_cap": 1} if denial == "model" else {
+                "token_cap": 64, "first_failure": "timeout", "compatible": True,
+            }
             requests, answer, error = asyncio.run(guarded_chat(**options))
             assert len(requests) == 1 and answer is None and error is AgentErrorCode.BUDGET_EXHAUSTED
             assert runtime.force_flush()
@@ -374,6 +378,21 @@ def test_retry_admission_denial_does_not_count_a_callback_that_never_started(den
             assert counter_points(server, "blogapp.agent.operation.errors") == {
                 (("operation", "chat"), ("status", expected_provider_status)): 1}
             assert len([span for span in traces(server) if span.name == "chat"]) == 1
+        finally:
+            runtime.shutdown()
+
+
+def test_openai_read_timeout_does_not_attempt_retry_admission():
+    with collector() as (server, endpoint):
+        runtime = configure_telemetry({"AGENT_OTEL_ENDPOINT": endpoint})
+        try:
+            requests, answer, error = asyncio.run(guarded_chat(first_failure="timeout", token_cap=64))
+            assert len(requests) == 1 and answer is None and error is AgentErrorCode.TIMEOUT
+            assert runtime.force_flush()
+            assert not counter_points(server, "blogapp.agent.call.retries")
+            assert not counter_points(server, "blogapp.agent.call.admission.rejections")
+            assert counter_points(server, "blogapp.agent.operation.errors") == {
+                (("operation", "chat"), ("status", "timeout")): 1}
         finally:
             runtime.shutdown()
 

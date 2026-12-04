@@ -8,6 +8,7 @@ namespace BlogApp.Core.Application.Features.AgentFeature.Services;
 public sealed record AgentResultCitationFacts(
     string? Kind,
     string? ArticleId,
+    long? ArticleRevision,
     string? ProfileId,
     long? ProfileRevision,
     string? ProfileContentHash,
@@ -69,6 +70,7 @@ public sealed record AgentResultFacts(
                     citations.Add(new AgentResultCitationFacts(
                         Text(citation, "kind"),
                         Text(citation, "article_id"),
+                        Long(citation, "article_revision"),
                         Text(citation, "profile_id"),
                         Long(citation, "profile_revision"),
                         Text(citation, "profile_content_hash"),

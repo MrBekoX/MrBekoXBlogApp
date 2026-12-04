@@ -2,10 +2,7 @@ using BlogApp.Core.Application.Common.Interfaces.Services;
 using BlogApp.Infrastructure.Services.Helpers;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
-using SixLabors.ImageSharp;
-using SixLabors.ImageSharp.Formats.Webp;
-using SixLabors.ImageSharp.Memory;
-using SixLabors.ImageSharp.Processing;
+using ImageMagick;
 
 namespace BlogApp.Infrastructure.Services;
 
@@ -20,6 +17,7 @@ public class FileStorageService(IHostEnvironment environment, ILogger<FileStorag
     };
 
     private readonly string _uploadsFolder = InitializeUploadsFolder(environment.ContentRootPath);
+    private const string StagingDirectoryName = ".image-processing";
 
     private static string InitializeUploadsFolder(string contentRootPath)
     {
@@ -53,6 +51,7 @@ public class FileStorageService(IHostEnvironment environment, ILogger<FileStorag
         options = ImageProcessingSecurity.ValidateOptions(options ?? new ImageUploadOptions());
         using var processing = await ImageProcessingSecurity.EnterAsync(cancellationToken).ConfigureAwait(false);
         var outputFiles = new List<string>();
+        var stagedImages = new List<StagedImage>();
         var completed = false;
         try
         {
@@ -64,87 +63,50 @@ public class FileStorageService(IHostEnvironment environment, ILogger<FileStorag
             if (!validationResult.IsValid)
                 throw ImageProcessingSecurity.InvalidImage(validationResult.ErrorMessage ?? "Invalid image.");
 
-            var expectedFrames = contentType switch
+            var (format, container) = contentType switch
             {
-                "image/png" => ImageProcessingSecurity.CountPngFrames(input, cancellationToken),
-                "image/webp" => ImageProcessingSecurity.CountWebpFrames(input, cancellationToken),
-                _ => (int?)null
+                "image/jpeg" => (MagickFormat.Jpeg, ImageContainerMetadata.InspectAndStripJpeg(input, cancellationToken)),
+                "image/png" => (MagickFormat.Png, ImageProcessingSecurity.InspectPng(input, cancellationToken)),
+                "image/gif" => (MagickFormat.Gif, ImageContainerMetadata.InspectAndStripGif(input, cancellationToken)),
+                "image/webp" => (MagickFormat.WebP, ImageProcessingSecurity.InspectWebp(input, cancellationToken)),
+                _ => throw ImageProcessingSecurity.InvalidImage("The image type is not supported.")
             };
-            if (contentType == "image/png")
-                ImageProcessingSecurity.RemovePngIccChunks(input, cancellationToken);
+            ImageProcessingSecurity.ValidatePlannedPixels(container.Width, container.Height, container.Frames, options);
+            if (format == MagickFormat.Png)
+                ImageProcessingSecurity.RemovePngIccChunks(input, cancellationToken, stripMetadata: true);
+            if (format == MagickFormat.WebP)
+                ImageContainerMetadata.StripWebpProfiles(input, cancellationToken);
 
-            Image image;
+            var animatedPng = format == MagickFormat.Png && container.Animated;
+            (MagickImageCollection Images, bool DefaultParticipates) source;
             try
             {
-                input.Position = 0;
-                var identifyOptions = processing.DecoderOptions(contentType is "image/png" or "image/webp"
-                    ? uint.MaxValue : ImageProcessingSecurity.MaximumFrames + 1u);
-                // The 3.1.12 full PNG Identify path mis-skips fdAT data on valid APNGs.
-                // Our envelope pass validated the entire container; let ImageSharp identify
-                // the original IHDR without traversing animation data a second time.
-                using var pngHeader = contentType == "image/png"
-                    ? new MemoryStream(input.GetBuffer(), 0, 33, writable: false, publiclyVisible: true)
-                    : null;
-                var info = await Image.IdentifyAsync(identifyOptions, pngHeader ?? input, cancellationToken).ConfigureAwait(false);
-                var allowedFrames = ImageProcessingSecurity.GetAllowedFrameCount(info);
-                expectedFrames ??= Math.Max(1, info.FrameMetadataCollection.Count);
-                if (expectedFrames > allowedFrames)
-                    throw ImageProcessingSecurity.InvalidImage("The image has too many frames or decoded pixels.");
-                ImageProcessingSecurity.ValidatePlannedPixels(info.Width, info.Height, expectedFrames.Value, options);
-
-                input.Position = 0;
-                // PNG and WebP containers have already been counted in full. Their 3.1.12
-                // MaxFrames counters do not reliably represent the number of stored frames.
-                var decodeOptions = processing.DecoderOptions(contentType is "image/png" or "image/webp"
-                    ? uint.MaxValue : (uint)allowedFrames + 1);
-                image = await Image.LoadAsync(decodeOptions, input, cancellationToken).ConfigureAwait(false);
-                if (image is null)
-                    throw ImageProcessingSecurity.InvalidImage("The image contains no decodable frames.");
-                try
-                {
-                    ImageProcessingSecurity.ValidateDecodedImage(image, allowedFrames, options);
-                    if (image.Width != info.Width || image.Height != info.Height || image.Frames.Count != expectedFrames)
-                        throw ImageProcessingSecurity.InvalidImage("The decoded image does not match its validated container.");
-                }
-                catch
-                {
-                    image.Dispose();
-                    throw;
-                }
+                source = animatedPng
+                    ? await FfmpegApngCodec.DecodeAsync(input, container.Width, container.Height, container.Frames,
+                        cancellationToken)
+                    : (await MagickUploadCodec.ReadAsync(input, format, container, cancellationToken), true);
             }
-            catch (Exception ex) when (ex is UnknownImageFormatException or ImageFormatException or
-                                       InvalidMemoryOperationException or NotSupportedException or ArgumentException or
-                                       OverflowException or EndOfStreamException or InvalidDataException)
+            catch (MagickCacheErrorException) when (format == MagickFormat.Png && !animatedPng)
             {
+                // Some PNG reads temporarily retain two Q16 caches. Preserve the
+                // admitted canvas through the bounded, row-streamed decode path.
+                source = await FfmpegApngCodec.DecodeAsync(input, container.Width, container.Height, 1,
+                    cancellationToken, still: true);
+            }
+            catch (Exception ex) when (ex is MagickException or EndOfStreamException or InvalidDataException)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
                 throw ImageProcessingSecurity.InvalidImage("The image is malformed or exceeds the supported processing limits.");
             }
 
-            using var decodedImage = image;
-
-            // SkipMetadata is partial in 3.1.12 (PNG still inflates iCCP). Never read ICC Entries.
-            image.Metadata.ExifProfile = null;
-            image.Metadata.XmpProfile = null;
-            image.Metadata.IccProfile = null;
-            image.Metadata.IptcProfile = null;
-            foreach (var frame in image.Frames)
-            {
-                frame.Metadata.ExifProfile = null;
-                frame.Metadata.XmpProfile = null;
-                frame.Metadata.IccProfile = null;
-                frame.Metadata.IptcProfile = null;
-            }
-
-            cancellationToken.ThrowIfCancellationRequested();
-            if (image.Width > options.MaxWidth || image.Height > options.MaxHeight)
-            {
-                image.Mutate(x => x.Resize(new ResizeOptions
-                {
-                    Mode = ResizeMode.Max,
-                    Size = new Size(options.MaxWidth, options.MaxHeight)
-                }));
-            }
-
-            ImageProcessingSecurity.ValidateDecodedImage(image, ImageProcessingSecurity.MaximumFrames, options);
+            using var images = source.Images;
+            ImageProcessingSecurity.ValidateDecodedImage(images, container.Width, container.Height, container.Frames);
+            var repeatCount = animatedPng ? images[0].AnimationIterations : container.RepeatCount;
+            MagickUploadCodec.PrepareImages(images, (uint)options.MaxWidth, (uint)options.MaxHeight, cancellationToken);
+            var width = checked((int)images[0].Width);
+            var height = checked((int)images[0].Height);
+            ImageProcessingSecurity.ValidatePlannedPixels(width, height, images.Count, options);
+            ImageProcessingSecurity.ValidateDecodedImage(images, width, height, container.Frames);
             cancellationToken.ThrowIfCancellationRequested();
 
             var safeFileName = FileValidationHelper.SanitizeFileName(fileName);
@@ -156,28 +118,23 @@ public class FileStorageService(IHostEnvironment environment, ILogger<FileStorag
             // Images klasörünü oluştur (thread-safe: Directory.CreateDirectory doesn't throw if exists)
             var imagesFolder = Path.Combine(_uploadsFolder, "images");
             Directory.CreateDirectory(imagesFolder); // Idempotent - safe for concurrent calls
+            var stagingFolder = Path.Combine(_uploadsFolder, StagingDirectoryName);
+            Directory.CreateDirectory(stagingFolder);
 
             var filePath = Path.Combine(imagesFolder, uniqueFileName);
-            outputFiles.Add(filePath);
+            var stagedPath = StageImage(stagingFolder, filePath, stagedImages, outputFiles);
 
-            // Kaydet
-            if (options.ConvertToWebP)
-            {
-                var encoder = new WebpEncoder { Quality = options.Quality };
-                await image.SaveAsync(filePath, encoder, cancellationToken);
-            }
-            else
-            {
-                await image.SaveAsync(filePath, cancellationToken);
-            }
+            var outputFormat = options.ConvertToWebP ? MagickFormat.WebP : format;
+            await SaveImagesAsync(images, stagedPath, outputFormat, container.Animated, source.DefaultParticipates,
+                repeatCount, options.ConvertToWebP ? options.Quality : null, container.Lossless, cancellationToken);
 
-            var fileInfo = new FileInfo(filePath);
+            var fileInfo = new FileInfo(stagedPath);
 
             var result = new ImageUploadResult
             {
                 Url = $"/uploads/images/{uniqueFileName}",
-                Width = image.Width,
-                Height = image.Height,
+                Width = width,
+                Height = height,
                 FileSize = fileInfo.Length,
                 ContentType = options.ConvertToWebP ? "image/webp" : GetContentType(extension)
             };
@@ -185,10 +142,17 @@ public class FileStorageService(IHostEnvironment environment, ILogger<FileStorag
             // Thumbnail oluştur
             if (options.GenerateThumbnail)
             {
-                var thumbnailResult = await CreateThumbnailAsync(image, baseFileName, uniqueId, options, imagesFolder, outputFiles, cancellationToken);
+                var thumbnailResult = await CreateThumbnailAsync(images, baseFileName, uniqueId, options, imagesFolder,
+                    stagingFolder, stagedImages, outputFiles, container.Animated, repeatCount, cancellationToken);
                 result.ThumbnailUrl = thumbnailResult;
             }
 
+            foreach (var staged in stagedImages)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                File.Move(staged.StagingPath, staged.DestinationPath);
+                outputFiles.Add(staged.DestinationPath);
+            }
             logger.LogInformation("Image uploaded: {Url}, Size: {Width}x{Height}, FileSize: {FileSize}KB",
                 result.Url, result.Width, result.Height, result.FileSize / 1024);
 
@@ -196,7 +160,11 @@ public class FileStorageService(IHostEnvironment environment, ILogger<FileStorag
             completed = true;
             return result;
         }
-        catch (InvalidMemoryOperationException)
+        catch (MagickException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw new OperationCanceledException(cancellationToken);
+        }
+        catch (MagickException error) when (error is MagickResourceLimitErrorException or MagickCacheErrorException)
         {
             throw ImageProcessingSecurity.InvalidImage("The image processing buffer budget was exceeded.");
         }
@@ -228,31 +196,57 @@ public class FileStorageService(IHostEnvironment environment, ILogger<FileStorag
         }
     }
 
-    private static async Task<string> CreateThumbnailAsync(Image image, string baseFileName, string uniqueId, ImageUploadOptions options, string folder, List<string> outputFiles, CancellationToken cancellationToken)
+    private sealed record StagedImage(string StagingPath, string DestinationPath);
+
+    private static string StageImage(string stagingFolder, string destination, List<StagedImage> stagedImages,
+        List<string> outputFiles)
+    {
+        var stagingPath = Path.Combine(stagingFolder, $"{Guid.NewGuid():N}.tmp");
+        stagedImages.Add(new StagedImage(stagingPath, destination));
+        outputFiles.Add(stagingPath);
+        return stagingPath;
+    }
+
+    private static async Task SaveImagesAsync(MagickImageCollection images, string path, MagickFormat format,
+        bool animated, bool defaultParticipates, uint repeatCount, int? webpQuality, IReadOnlyList<bool>? lossless,
+        CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        using var thumbnail = image.Clone(x => x.Resize(new ResizeOptions
+        if (animated && format == MagickFormat.WebP)
         {
-            Mode = ResizeMode.Crop,
-            Size = new Size(options.ThumbnailWidth, options.ThumbnailHeight)
-        }));
-        ImageProcessingSecurity.ValidateDecodedImage(thumbnail, ImageProcessingSecurity.MaximumFrames, options, includePlannedThumbnail: false);
-        cancellationToken.ThrowIfCancellationRequested();
-
-        var extension = options.ConvertToWebP ? ".webp" : ".jpg";
-        var thumbnailFileName = $"{baseFileName}_{uniqueId}_thumb{extension}";
-        var thumbnailPath = Path.Combine(folder, thumbnailFileName);
-        outputFiles.Add(thumbnailPath);
-
-        if (options.ConvertToWebP)
+            await ExactWebpAnimation.WriteAsync(images, path, webpQuality, repeatCount, lossless, cancellationToken);
+        }
+        else if (animated && format == MagickFormat.Png)
         {
-            var encoder = new WebpEncoder { Quality = options.Quality };
-            await thumbnail.SaveAsync(thumbnailPath, encoder, cancellationToken);
+            await FfmpegApngCodec.EncodeAsync(images, path, defaultParticipates, cancellationToken);
         }
         else
         {
-            await thumbnail.SaveAsync(thumbnailPath, cancellationToken);
+            await using var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            if (animated && format == MagickFormat.Gif)
+                await images.WriteAsync(output, format, cancellationToken);
+            else
+                await MagickUploadCodec.WriteStillAsync(images[0], output, format,
+                    webpQuality ?? (lossless?[0] == true ? 100 : null), cancellationToken);
         }
+        cancellationToken.ThrowIfCancellationRequested();
+    }
+
+    private static async Task<string> CreateThumbnailAsync(MagickImageCollection images, string baseFileName, string uniqueId,
+        ImageUploadOptions options, string folder, string stagingFolder, List<StagedImage> stagedImages, List<string> outputFiles,
+        bool animated, uint repeatCount,
+        CancellationToken cancellationToken)
+    {
+        using var thumbnail = MagickUploadCodec.CreateThumbnail(images, (uint)options.ThumbnailWidth,
+            (uint)options.ThumbnailHeight, preserveAnimation: options.ConvertToWebP, cancellationToken);
+        var extension = options.ConvertToWebP ? ".webp" : ".jpg";
+        var thumbnailFileName = $"{baseFileName}_{uniqueId}_thumb{extension}";
+        var thumbnailPath = Path.Combine(folder, thumbnailFileName);
+        var stagedPath = StageImage(stagingFolder, thumbnailPath, stagedImages, outputFiles);
+
+        await SaveImagesAsync(thumbnail, stagedPath, options.ConvertToWebP ? MagickFormat.WebP : MagickFormat.Jpeg,
+            animated && options.ConvertToWebP, defaultParticipates: true, repeatCount,
+            options.ConvertToWebP ? options.Quality : null, lossless: null, cancellationToken);
 
         return $"/uploads/images/{thumbnailFileName}";
     }
@@ -261,27 +255,13 @@ public class FileStorageService(IHostEnvironment environment, ILogger<FileStorag
     {
         try
         {
-            if (string.IsNullOrEmpty(fileUrl))
-                return Task.FromResult(false);
-
-            // URL'den dosya yolunu çıkar
-            var relativePath = fileUrl.TrimStart('/').Replace('/', Path.DirectorySeparatorChar);
-            var filePath = Path.Combine(environment.ContentRootPath, relativePath);
-
-            // Path Traversal koruması: Dosyanın uploads klasörü içinde olduğunu doğrula
-            var fullPath = Path.GetFullPath(filePath);
-            var uploadsFullPath = Path.GetFullPath(_uploadsFolder);
-
-            if (!fullPath.StartsWith(uploadsFullPath, StringComparison.OrdinalIgnoreCase))
+            var filePath = ResolveUploadPath(fileUrl);
+            if (filePath is null)
             {
-                // GÜVENLİK DÜZELTMESİ: Path Traversal (Dizin Geçişi) saldırılarına karşı koruma.
-                // Kullanıcının "uploads" klasörü dışındaki dosyalara erişmesini engeller.
-                logger.LogWarning("Path traversal attempt detected: {FileUrl}", fileUrl);
+                logger.LogWarning("Rejected a file deletion outside the public upload boundary");
                 return Task.FromResult(false);
             }
 
-            // TOCTOU FIX: File.Exists + File.Delete yerine direkt delete + exception handling
-            // Bu yaklaşım race condition'ı önler
             try
             {
                 File.Delete(filePath);
@@ -301,27 +281,64 @@ public class FileStorageService(IHostEnvironment environment, ILogger<FileStorag
         }
         catch (Exception ex)
         {
-            logger.LogError(ex, "Error deleting file {FileUrl}", fileUrl);
+            logger.LogError(ex, "Error deleting media file");
             return Task.FromResult(false);
         }
     }
 
     public Task<bool> ExistsAsync(string fileUrl, CancellationToken cancellationToken = default)
     {
-        if (string.IsNullOrEmpty(fileUrl))
-            return Task.FromResult(false);
+        var filePath = ResolveUploadPath(fileUrl);
+        return Task.FromResult(filePath is not null && File.Exists(filePath));
+    }
 
-        var relativePath = fileUrl.TrimStart('/').Replace('/', Path.DirectorySeparatorChar);
-        var filePath = Path.Combine(environment.ContentRootPath, relativePath);
+    private string? ResolveUploadPath(string fileUrl)
+    {
+        if (string.IsNullOrWhiteSpace(fileUrl))
+            return null;
 
-        // Path Traversal koruması
-        var fullPath = Path.GetFullPath(filePath);
-        var uploadsFullPath = Path.GetFullPath(_uploadsFolder);
+        try
+        {
+            var root = Path.GetFullPath(_uploadsFolder);
+            var location = fileUrl.TrimStart('/').Replace('/', Path.DirectorySeparatorChar);
+            var candidate = Path.GetFullPath(Path.Combine(environment.ContentRootPath, location));
+            var relative = Path.GetRelativePath(root, candidate);
+            if (relative is "." or ".." || Path.IsPathRooted(relative)
+                || relative.StartsWith($"..{Path.DirectorySeparatorChar}", StringComparison.Ordinal))
+                return null;
 
-        if (!fullPath.StartsWith(uploadsFullPath, StringComparison.OrdinalIgnoreCase))
-            return Task.FromResult(false);
+            var parts = relative.Split(Path.DirectorySeparatorChar);
+            var windows = OperatingSystem.IsWindows();
+            var comparison = windows ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            if (string.Equals(parts[0], StagingDirectoryName, comparison))
+                return null;
+            // Public upload names never use Windows stream separators or aliases
+            // formed by trailing spaces and periods.
+            if (windows && parts.Any(part => part.Contains(':') || part.EndsWith(' ') || part.EndsWith('.')))
+                return null;
 
-        return Task.FromResult(File.Exists(filePath));
+            var current = root;
+            if ((File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0)
+                return null;
+            foreach (var part in parts)
+            {
+                current = Path.Combine(current, part);
+                try
+                {
+                    if ((File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0)
+                        return null;
+                }
+                catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException)
+                {
+                    break;
+                }
+            }
+            return candidate;
+        }
+        catch (Exception error) when (error is ArgumentException or NotSupportedException or IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
     }
 
     private static string GenerateUniqueFileName(string fileName)

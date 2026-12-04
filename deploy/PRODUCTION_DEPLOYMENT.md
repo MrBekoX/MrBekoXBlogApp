@@ -8,13 +8,23 @@ into logs or issue comments, and never run `docker compose config` without
 ## 1. Prepare images away from t3.micro
 
 Use [the image build guide](DOCKER_HUB_DEPLOYMENT.md). Build the API, web and agent
-from the same checkout with one immutable release tag and `linux/amd64` platform.
+from the same checkout with one release tag and the `linux/amd64` platform.
 Do not compile .NET or Next.js on the 1 GiB instance. The manual GitHub workflow
 `image-build.yml` can build all three; registry publishing defaults to disabled.
 Pass the exact production `https://DOMAIN` as the build-time site origin and
 the approved public author name; these values cannot be changed by adding
 container environment variables after the Next.js image is built.
 Configure an authorized registry pull identity on EC2 if images are private.
+
+Download `release-manifest.json` from the successful publication workflow for
+the reviewed commit. Check its `revision` against that commit and keep a copy
+with the release records. Install it beside `deploy.sh`. In `.env` set
+`IMAGE_REPOSITORY` and `RELEASE_TAG` to the published values and copy the three
+`sha256:…` values after `@` from `images.api`, `images.agent` and `images.web`
+to `API_IMAGE_DIGEST`, `AGENT_IMAGE_DIGEST` and `WEB_IMAGE_DIGEST` respectively.
+The host preflight requires the rendered Compose references to match this
+manifest. Compose pulls by digest for the API, web image, worker, agent
+migration and RabbitMQ role bootstrap.
 
 HTML uses a fresh per-request CSP nonce and is dynamically rendered with private,
 no-store caching. Keep this policy at any future CDN; do not cache HTML across
@@ -125,13 +135,13 @@ bundle, raw source text, or full environment into CI logs. Back up the private
 bundle separately to encrypted private storage; restoring images alone does not
 restore this source.
 
-Set `AGENT_LLM_MODEL` to the actual selected model. `AGENT_LLM_API_KEY` may also
-supply embeddings when it is an OpenAI key using the default OpenAI LLM endpoint.
-For another LLM provider, set `AGENT_EMBEDDING_API_KEY` to a separate OpenAI key.
-Embeddings always use OpenAI `text-embedding-3-small` with 1536 dimensions. Text
-chunks and user questions are transmitted to OpenAI; there is no local hash or
-JSON embedding substitute. Existing canonical profile JSON remains source
-content, and messaging JSON remains the wire contract.
+Enter the OpenAI project key in `AGENT_LLM_API_KEY`. At the default OpenAI
+endpoint, the worker defaults to `gpt-6-luna` through the Responses API. With
+both base URLs set to the official OpenAI endpoint, one project key can also
+authenticate `text-embedding-3-small` with 1536 dimensions. A custom generation
+or embedding endpoint requires an explicit `AGENT_EMBEDDING_API_KEY`. A custom
+generation endpoint also requires `AGENT_LLM_MODEL`.
+[OpenAI model catalog](https://developers.openai.com/api/docs/models)
 
 ## 3. Verify storage before the first apply
 
@@ -233,9 +243,13 @@ automatically restart a merely unhealthy container; the worker exits on fatal
 supervised-task failure, while dependency alarms require operator action. Log
 rotation is bounded. Rotate/restrict logs and backups as they can contain content.
 
-For application rollback, select the previously verified `RELEASE_TAG` for all
-three images together, review compatibility of both EF and Alembic migrations,
-and run validation before applying. Do not downgrade databases or run the legacy
+For application rollback, restore the previously verified manifest, release
+tag and all three digest pins together. Retain those records before applying a
+new release. For a deployment that predates manifests, record the actual running
+image references and repository digests and verify a rollback procedure before
+applying the first manifest-pinned release. A current registry tag is insufficient
+evidence of what the host was running. Review compatibility of both EF and Alembic
+migrations, and run validation before applying. Do not downgrade databases or run the legacy
 `rollback-migration.sh` automatically. A schema rollback/data restore requires a
 reviewed maintenance procedure and a tested restore, with worker/API writers
 stopped. Preserve `uploads`, data-protection `keys`, PostgreSQL and RabbitMQ data.
@@ -259,11 +273,13 @@ An older application cannot resume new DB-only checkpoints from the retained fil
 volume. Keep the new checkpoint adapter when rolling back unrelated changes, or
 review an explicit quiesced export/recovery procedure before a version downgrade.
 
-Provider capabilities remain operator-selected through
-`AGENT_LLM_OUTPUT_TOKEN_PARAMETER`, `AGENT_LLM_SUPPORTS_TEMPERATURE` and
-`AGENT_LLM_STREAM_USAGE`. Existing defaults are preserved. Per-source indexing
+Set `AGENT_LLM_API_MODE` when selecting `responses` or `chat_completions`
+explicitly. Responses reasoning effort is configurable through
+`AGENT_LLM_REASONING_EFFORT` when the selected model supports that effort.
+Chat Completions capabilities use `AGENT_LLM_OUTPUT_TOKEN_PARAMETER`,
+`AGENT_LLM_SUPPORTS_TEMPERATURE` and `AGENT_LLM_STREAM_USAGE`. Per-source indexing
 bounds use `AGENT_CONTENT_SYNC_MAX_EMBEDDING_TOKENS` and
-`AGENT_CONTENT_SYNC_MAX_EMBEDDING_REQUESTS`; they are not a global monetary limit.
+`AGENT_CONTENT_SYNC_MAX_EMBEDDING_REQUESTS`.
 
 Optional trace export is disabled with empty endpoints. `API_OTEL_ENDPOINT` and
 `AGENT_OTEL_ENDPOINT` accept full OTLP/HTTP `/v1/traces` URLs; the worker also uses

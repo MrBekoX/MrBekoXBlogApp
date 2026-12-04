@@ -1,19 +1,12 @@
 using System.Buffers;
 using System.Buffers.Binary;
-using System.Runtime.CompilerServices;
 using BlogApp.Core.Application.Common.Interfaces.Services;
 using BlogApp.Core.Domain.Exceptions;
-using SixLabors.ImageSharp;
-using SixLabors.ImageSharp.Formats;
-using SixLabors.ImageSharp.Formats.Gif;
-using SixLabors.ImageSharp.Formats.Jpeg;
-using SixLabors.ImageSharp.Formats.Png;
-using SixLabors.ImageSharp.Formats.Webp;
-using SixLabors.ImageSharp.Memory;
+using ImageMagick;
 
 namespace BlogApp.Infrastructure.Services.Helpers;
 
-/// <summary>Limits the upload processing path without changing ImageSharp's global configuration.</summary>
+/// <summary>Bounds image containers and holds native pixel-cache limits for each upload.</summary>
 internal static class ImageProcessingSecurity
 {
     internal const int MaximumInputBytes = 10 * 1024 * 1024;
@@ -25,12 +18,6 @@ internal static class ImageProcessingSecurity
 
     // The gate covers copying, identification, decoding, transforms and all output encoding.
     private static readonly SemaphoreSlim ProcessingGate = new(1, 1);
-    private static readonly MemoryAllocator SharedAllocator = MemoryAllocator.Create(new MemoryAllocatorOptions
-    {
-        MaximumPoolSizeMegabytes = 8,
-        AllocationLimitMegabytes = 128
-    });
-
     internal static async Task<ProcessingSession> EnterAsync(CancellationToken cancellationToken)
     {
         await ProcessingGate.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -121,18 +108,11 @@ internal static class ImageProcessingSecurity
         return (int)((long)width * height);
     }
 
-    internal static int GetAllowedFrameCount(ImageInfo info)
-    {
-        var pixels = ValidateSize(info.Width, info.Height);
-        var allowed = (int)Math.Min(MaximumFrames, MaximumCanvasPixels / pixels);
-        if (info.FrameMetadataCollection.Count > allowed)
-            throw InvalidImage("The image has too many frames or decoded pixels.");
-        return allowed;
-    }
-
     internal static void ValidatePlannedPixels(int width, int height, int frames, ImageUploadOptions options)
     {
         var canvasPixels = (long)ValidateSize(width, height) * frames;
+        if (frames is <= 0 or > MaximumFrames || canvasPixels > MaximumCanvasPixels)
+            throw InvalidImage("The image has too many frames or decoded pixels.");
         var thumbnailPixels = options.GenerateThumbnail
             ? (long)options.ThumbnailWidth * options.ThumbnailHeight * frames
             : 0;
@@ -140,26 +120,16 @@ internal static class ImageProcessingSecurity
             throw new ValidationException("Options", "The image and planned thumbnails exceed the combined pixel budget.");
     }
 
-    internal static void ValidateDecodedImage(Image image, int allowedFrames, ImageUploadOptions options, bool includePlannedThumbnail = true)
+    internal static void ValidateDecodedImage(MagickImageCollection images, int width, int height, int frames)
     {
-        if (image.Frames.Count > allowedFrames)
-            throw InvalidImage("The image has too many frames or decoded pixels.");
-
-        long totalPixels = 0;
-        foreach (var frame in image.Frames)
-        {
-            totalPixels += ValidateSize(frame.Width, frame.Height);
-            if (totalPixels > MaximumCanvasPixels)
-                throw InvalidImage("The image has too many decoded pixels.");
-        }
-
-        if (includePlannedThumbnail)
-            ValidatePlannedPixels(image.Width, image.Height, image.Frames.Count, options);
+        if (images.Count != frames || images.Any(frame => frame.Width != width || frame.Height != height))
+            throw InvalidImage("The decoded image does not match its validated container.");
     }
 
-    // In 3.1.12 the animated WebP decoder counts optional chunks towards MaxFrames.
-    // Count top-level ANMF chunks first, then decode without that truncation option.
-    internal static int CountWebpFrames(MemoryStream input, CancellationToken cancellationToken)
+    internal sealed record ContainerInfo(int Width, int Height, int Frames, bool Animated,
+        IReadOnlyList<uint>? Durations = null, uint RepeatCount = 1, IReadOnlyList<bool>? Lossless = null);
+
+    internal static ContainerInfo InspectWebp(MemoryStream input, CancellationToken cancellationToken)
     {
         var bytes = input.GetBuffer().AsSpan(0, (int)input.Length);
         if (bytes.Length < 12 || !bytes[..4].SequenceEqual("RIFF"u8) || !bytes.Slice(8, 4).SequenceEqual("WEBP"u8))
@@ -178,6 +148,10 @@ internal static class ImageProcessingSecurity
         var animationDeclared = false;
         var hasAnimation = false;
         var metadataAfterFrames = false;
+        var durations = new List<uint>();
+        var lossless = new List<bool>();
+        uint repeatCount = 1;
+        var hasStillPixels = false;
         while (position < end)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -205,12 +179,14 @@ internal static class ImageProcessingSecurity
                 if (!animationDeclared || hasAnimation || length != 6)
                     throw InvalidImage("Invalid WebP animation header.");
                 hasAnimation = true;
+                repeatCount = BinaryPrimitives.ReadUInt16LittleEndian(data[4..]);
             }
             else if (type.SequenceEqual("ANMF"u8))
             {
                 if (!hasAnimation || metadataAfterFrames || ++frames > MaximumFrames)
                     throw InvalidImage("Invalid WebP animation frame count or ordering.");
-                ValidateWebpFrame(data, canvasWidth, canvasHeight);
+                lossless.Add(ValidateWebpFrame(data, canvasWidth, canvasHeight));
+                durations.Add((uint)ReadUInt24(data.Slice(12, 3)));
                 if ((long)canvasWidth * canvasHeight * frames > MaximumCanvasPixels)
                     throw InvalidImage("The image has too many decoded pixels.");
             }
@@ -224,24 +200,56 @@ internal static class ImageProcessingSecurity
             {
                 if (animationDeclared || hasAnimation)
                     throw InvalidImage("Animation pixels must be inside a WebP frame.");
+                if (!type.SequenceEqual("ALPH"u8))
+                {
+                    if (hasStillPixels)
+                        throw InvalidImage("A still WebP must contain one pixel chunk.");
+                    hasStillPixels = true;
+                    lossless.Add(type.SequenceEqual("VP8L"u8));
+                    var (width, height) = ReadWebpPixelSize(type, data);
+                    if (hasExtendedHeader && (width != canvasWidth || height != canvasHeight))
+                        throw InvalidImage("The WebP pixel dimensions do not match the canvas.");
+                    (canvasWidth, canvasHeight) = (width, height);
+                }
             }
             else
             {
-                // The 3.1.12 animation decoder does not skip unknown payloads. They
-                // could otherwise be interpreted as additional, uncounted ANMF chunks.
                 throw InvalidImage("The WebP chunk type is not supported for upload processing.");
             }
             position = next;
         }
 
-        if (animationDeclared != hasAnimation || (hasAnimation && frames == 0))
+        if (animationDeclared != hasAnimation || (hasAnimation ? frames == 0 : !hasStillPixels))
             throw InvalidImage("Incomplete WebP animation.");
-        return Math.Max(1, frames);
+        return new ContainerInfo(canvasWidth, canvasHeight, Math.Max(1, frames), hasAnimation, durations, repeatCount, lossless);
     }
 
     private static int ReadUInt24(ReadOnlySpan<byte> bytes) => bytes[0] | (bytes[1] << 8) | (bytes[2] << 16);
 
-    private static void ValidateWebpFrame(ReadOnlySpan<byte> data, int canvasWidth, int canvasHeight)
+    private static (int Width, int Height) ReadWebpPixelSize(ReadOnlySpan<byte> type, ReadOnlySpan<byte> data)
+    {
+        int width, height;
+        if (type.SequenceEqual("VP8L"u8) && data.Length >= 5 && data[0] == 0x2f && (data[4] >> 5) == 0)
+        {
+            var header = BinaryPrimitives.ReadUInt32LittleEndian(data[1..]);
+            width = (int)(header & 0x3fff) + 1;
+            height = (int)((header >> 14) & 0x3fff) + 1;
+        }
+        else if (type.SequenceEqual("VP8 "u8) && data.Length >= 10 && (data[0] & 1) == 0
+            && data[3] == 0x9d && data[4] == 0x01 && data[5] == 0x2a)
+        {
+            width = BinaryPrimitives.ReadUInt16LittleEndian(data[6..]) & 0x3fff;
+            height = BinaryPrimitives.ReadUInt16LittleEndian(data[8..]) & 0x3fff;
+        }
+        else
+        {
+            throw InvalidImage("Invalid WebP pixel header.");
+        }
+        ValidateSize(width, height);
+        return (width, height);
+    }
+
+    private static bool ValidateWebpFrame(ReadOnlySpan<byte> data, int canvasWidth, int canvasHeight)
     {
         if (data.Length < 24)
             throw InvalidImage("Truncated WebP animation frame.");
@@ -267,15 +275,18 @@ internal static class ImageProcessingSecurity
         if (!type.SequenceEqual("VP8 "u8) && !(type.SequenceEqual("VP8L"u8) && !hasAlpha))
             throw InvalidImage("Invalid WebP frame pixel chunk.");
         var pixelLength = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(position + 4, 4));
-        // ReadFrame does not seek to the declared ANMF end. No nested trailing chunks
-        // may remain for the outer decoder to reinterpret as another frame.
         if ((long)position + 8 + pixelLength + (pixelLength & 1) != data.Length)
             throw InvalidImage("The WebP frame does not match its chunk envelope.");
+        if (ReadWebpPixelSize(type, data.Slice(position + 8, (int)pixelLength)) != (width, height))
+            throw InvalidImage("The WebP animation frame pixels do not match its dimensions.");
+        return type.SequenceEqual("VP8L"u8);
     }
 
-    // Only validate chunk envelopes and animation counts. ImageSharp owns PNG payload/CRC decoding.
-    // A non-animated IDAT default image is retained as an extra stored frame by ImageSharp 3.1.12.
-    internal static int CountPngFrames(MemoryStream input, CancellationToken cancellationToken)
+    internal static int CountPngFrames(MemoryStream input, CancellationToken cancellationToken) =>
+        InspectPng(input, cancellationToken).Frames;
+
+    // A non-animated IDAT default image counts as a separately stored frame.
+    internal static ContainerInfo InspectPng(MemoryStream input, CancellationToken cancellationToken)
     {
         var bytes = input.GetBuffer().AsSpan(0, (int)input.Length);
         ReadOnlySpan<byte> signature = [137, 80, 78, 71, 13, 10, 26, 10];
@@ -308,9 +319,8 @@ internal static class ImageProcessingSecurity
             var type = bytes.Slice(offset + 4, 4);
             var data = bytes.Slice(offset + 8, (int)length);
 
-            // ImageSharp 3.1.12 resynchronizes on invalid type bytes instead of
-            // skipping their declared envelope. Keep both parsers on the same
-            // chunk boundaries so hidden frame controls cannot escape counting.
+            // PNG chunk types are four ASCII letters. Enforce one envelope
+            // interpretation before handing image bytes to a codec.
             foreach (var value in type)
             {
                 if ((value < 'A' || value > 'Z') && (value < 'a' || value > 'z'))
@@ -366,8 +376,7 @@ internal static class ImageProcessingSecurity
             }
             else if (type.SequenceEqual("fdAT"u8))
             {
-                // A split data group makes the 3.1.12 decoder add another stored frame
-                // without another fcTL. Reject that representation before allocating pixels.
+                // Each frame's pixel chunks form one adjacent data group.
                 if (!declaredFrames.HasValue || !hasDefaultData || currentFrameIsRoot || frameControls == 0 || length < 4 ||
                     (!frameNeedsData && !previousChunkWasFrameData))
                     throw InvalidImage("Invalid PNG animation-frame data.");
@@ -381,7 +390,7 @@ internal static class ImageProcessingSecurity
                 var frames = declaredFrames.HasValue ? frameControls + (rootIncluded ? 0 : 1) : 1;
                 if (frames > MaximumFrames || (long)width * height * frames > MaximumCanvasPixels)
                     throw InvalidImage("The image has too many frames or decoded pixels.");
-                return frames;
+                return new ContainerInfo(width, height, frames, declaredFrames.HasValue);
             }
 
             previousChunkWasFrameData = type.SequenceEqual("fdAT"u8);
@@ -391,12 +400,9 @@ internal static class ImageProcessingSecurity
         throw InvalidImage("The PNG end chunk is missing.");
     }
 
-    internal static void RemovePngIccChunks(MemoryStream input, CancellationToken cancellationToken)
+    internal static void RemovePngIccChunks(MemoryStream input, CancellationToken cancellationToken, bool stripMetadata = false)
     {
-        // 3.1.12 ignores SkipMetadata for PNG iCCP and inflates each profile into
-        // managed arrays outside the pixel allocator. Profiles were already
-        // discarded before transforms; remove these opaque envelopes before
-        // identification/decoding instead. Do not inspect ICC tag contents.
+        // Remove opaque ICC envelopes before any codec can inflate the profile.
         var bytes = input.GetBuffer().AsSpan(0, (int)input.Length);
         var write = 8;
         var position = 8;
@@ -410,7 +416,10 @@ internal static class ImageProcessingSecurity
             var total = 12L + length;
             if (total > bytes.Length - position)
                 throw InvalidImage("Truncated PNG chunk.");
-            if (!bytes.Slice(position + 4, 4).SequenceEqual("iCCP"u8))
+            var type = bytes.Slice(position + 4, 4);
+            var discard = type.SequenceEqual("iCCP"u8) || stripMetadata && (type.SequenceEqual("eXIf"u8)
+                || type.SequenceEqual("iTXt"u8) || type.SequenceEqual("zTXt"u8) || type.SequenceEqual("tEXt"u8));
+            if (!discard)
             {
                 bytes.Slice(position, (int)total).CopyTo(bytes[write..]);
                 write += (int)total;
@@ -426,89 +435,55 @@ internal static class ImageProcessingSecurity
     internal sealed class ProcessingSession : IDisposable
     {
         private int disposed;
+        private readonly ulong oldMemory = ResourceLimits.Memory;
+        private readonly ulong oldRequest = ResourceLimits.MaxMemoryRequest;
+        private readonly ulong oldDisk = ResourceLimits.Disk;
+        private readonly ulong oldArea = ResourceLimits.Area;
+        private readonly ulong oldWidth = ResourceLimits.Width;
+        private readonly ulong oldHeight = ResourceLimits.Height;
+        private readonly ulong oldList = ResourceLimits.ListLength;
+        private readonly ulong oldThreads = ResourceLimits.Thread;
 
         internal ProcessingSession()
         {
-            Configuration = new Configuration(new JpegConfigurationModule(), new PngConfigurationModule(),
-                new GifConfigurationModule(), new WebpConfigurationModule())
-            {
-                MaxDegreeOfParallelism = 1,
-                MemoryAllocator = new AccountingMemoryAllocator(SharedAllocator)
-            };
-        }
-
-        internal Configuration Configuration { get; }
-
-        internal DecoderOptions DecoderOptions(uint maxFrames) => new()
-        {
-            Configuration = Configuration,
-            SkipMetadata = true,
-            MaxFrames = maxFrames
-        };
-
-        public void Dispose()
-        {
-            if (Interlocked.Exchange(ref disposed, 1) == 0)
-                ProcessingGate.Release();
-        }
-    }
-
-    /// <summary>Caps live requested ImageSharp buffer bytes, not managed metadata arrays or total process RAM.</summary>
-    private sealed class AccountingMemoryAllocator(MemoryAllocator inner) : MemoryAllocator
-    {
-        private long allocatedBytes;
-
-        // Route MemoryGroup allocations through this allocator's public Allocate override.
-        protected override int GetBufferCapacityInBytes() => 4 * 1024 * 1024;
-
-        public override IMemoryOwner<T> Allocate<T>(int length, AllocationOptions options = AllocationOptions.None)
-        {
-            if (length < 0)
-                throw new InvalidMemoryOperationException("Negative image buffer size.");
-            var bytes = (long)Unsafe.SizeOf<T>() * length;
-            while (true)
-            {
-                var current = Volatile.Read(ref allocatedBytes);
-                if (bytes > MaximumActiveBufferBytes - current)
-                    throw new InvalidMemoryOperationException("The image processing buffer budget was exceeded.");
-                if (Interlocked.CompareExchange(ref allocatedBytes, current + bytes, current) == current)
-                    break;
-            }
-
-            IMemoryOwner<T>? owner = null;
             try
             {
-                owner = inner.Allocate<T>(length, options);
-                return new AccountedOwner<T>(owner, this, bytes);
+                ResourceLimits.Memory = Math.Min(oldMemory, MaximumActiveBufferBytes);
+                ResourceLimits.MaxMemoryRequest = Math.Min(oldRequest, MaximumActiveBufferBytes);
+                ResourceLimits.Disk = 0;
+                // Magick uses exclusive resource thresholds. Container validation
+                // and the post-decode equality check enforce the inclusive limits.
+                ResourceLimits.Area = Math.Min(oldArea, (ulong)MaximumCanvasPixels + 1);
+                ResourceLimits.Width = Math.Min(oldWidth, MaximumDimension + 1u);
+                ResourceLimits.Height = Math.Min(oldHeight, MaximumDimension + 1u);
+                ResourceLimits.ListLength = Math.Min(oldList, MaximumFrames + 1u);
+                ResourceLimits.Thread = 1;
             }
             catch
             {
-                owner?.Dispose();
-                Interlocked.Add(ref allocatedBytes, -bytes);
+                RestoreLimits();
                 throw;
             }
         }
 
-        private sealed class AccountedOwner<T>(IMemoryOwner<T> owner, AccountingMemoryAllocator allocator, long bytes) : IMemoryOwner<T>
+        private void RestoreLimits()
         {
-            private IMemoryOwner<T>? currentOwner = owner;
+            ResourceLimits.Thread = oldThreads;
+            ResourceLimits.ListLength = oldList;
+            ResourceLimits.Height = oldHeight;
+            ResourceLimits.Width = oldWidth;
+            ResourceLimits.Area = oldArea;
+            ResourceLimits.Disk = oldDisk;
+            ResourceLimits.MaxMemoryRequest = oldRequest;
+            ResourceLimits.Memory = oldMemory;
+        }
 
-            public Memory<T> Memory => Volatile.Read(ref currentOwner)?.Memory ?? throw new ObjectDisposedException(nameof(AccountedOwner<T>));
-
-            public void Dispose()
-            {
-                var current = Interlocked.Exchange(ref currentOwner, null);
-                if (current is null)
-                    return;
-                try
-                {
-                    current.Dispose();
-                }
-                finally
-                {
-                    Interlocked.Add(ref allocator.allocatedBytes, -bytes);
-                }
-            }
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref disposed, 1) != 0)
+                return;
+            try { RestoreLimits(); }
+            finally { ProcessingGate.Release(); }
         }
     }
 }

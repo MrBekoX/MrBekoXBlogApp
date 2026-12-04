@@ -7,7 +7,7 @@
 # AGENT_PROFILE_DIR ile bağlanır; çalışma zamanı cwd'ye veya geliştirici
 # dosya yoluna bağlı değildir. Backend imajı aynı commit'ten derlenmelidir
 # (profil revision/hash uyumu; bkz. src/content/author-profile/README.md).
-FROM python:3.13-slim@sha256:d98cc29d3266e535dd9da1099688d9cb3ca4753813571e071763d17725460962 AS runtime
+FROM python:3.13.18-alpine3.24@sha256:9ef1a599f863231c3d91e941389bfdc4a2d6070557243d54df1a4e57015b960e AS runtime
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -16,16 +16,23 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /srv/ai-agent-service
 
+RUN apk upgrade --no-cache
+
 COPY src/services/ai-agent-service/pyproject.toml ./
 COPY src/services/ai-agent-service/requirements.lock ./
 COPY src/services/ai-agent-service/app ./app
 COPY src/services/ai-agent-service/migrations ./migrations
-RUN pip install --require-hashes -r requirements.lock \
-    && pip install --no-deps .
+# Runtime dependencies must use the locked wheels. Remove the build-only Python
+# installer and its bundled and vendored dependencies from the finished image.
+RUN python -m pip install --only-binary=:all: --require-hashes -r requirements.lock \
+    && python -m pip install --no-deps . \
+    && python -m pip check \
+    && python -m pip uninstall --yes pip setuptools \
+    && rm -rf /usr/local/lib/python3.13/ensurepip
 
 COPY src/content/author-profile /srv/content/author-profile
 
-RUN groupadd -g 1001 agent && useradd -u 1001 -g agent -s /usr/sbin/nologin agent \
+RUN addgroup -g 1001 agent && adduser -D -H -u 1001 -G agent -s /sbin/nologin agent \
     && mkdir -p /srv/ai-agent-service/.agent_checkpoints \
     && chown -R agent:agent /srv
 USER agent

@@ -336,9 +336,12 @@ def test_llm_settings_without_key_are_configuration_errors() -> None:
         assert excinfo.value.code is AgentErrorCode.CONFIG_ERROR
 
 
-def test_llm_settings_with_key_but_no_model_raises_config_error() -> None:
+def test_compatible_llm_settings_with_key_but_no_model_raise_config_error() -> None:
     with pytest.raises(PortError) as excinfo:
-        LlmProviderSettings.from_env({"AGENT_LLM_API_KEY": "sk-test-fake-anahtar-degil"})
+        LlmProviderSettings.from_env({
+            "AGENT_LLM_API_KEY": "sk-test-fake-anahtar-degil",
+            "AGENT_LLM_BASE_URL": "https://llm.test/v1",
+        })
 
     assert excinfo.value.code is AgentErrorCode.CONFIG_ERROR
     assert "AGENT_LLM_MODEL" in excinfo.value.message

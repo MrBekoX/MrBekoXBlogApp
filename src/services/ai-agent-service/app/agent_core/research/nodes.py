@@ -913,18 +913,34 @@ def make_control(deps: ResearchDeps) -> Callable[[ResearchState], Any]:
                             for index, claim in enumerate(claims, start=1)]
         if not claims:
             source_evidence = _question_sources(state, deps)
-        try:
-            verified = await verify_answer(answer=summary, question=context.question, evidence=source_evidence,
-                model=deps.model, guard=deps.guard, action_id="research:verify", cancel=deps.tasks.cancel,
+
+        async def verify_summary(answer: str, action_id: str):
+            return await verify_answer(answer=answer, question=context.question, evidence=source_evidence,
+                model=deps.model, guard=deps.guard, action_id=action_id, cancel=deps.tasks.cancel,
                 deadline=deps.deadline, events_sink=verification_events,
                 require_question_answer=not claims, require_complete_answer=not claims)
+
+        try:
+            verified = await verify_summary(summary, "research:verify")
+            omitted_segments = bool(verified.rejected)
+            if not claims and verified.answer and omitted_segments and not verified.answers_all_parts:
+                # The coverage proof should describe the text the reader will actually see.
+                try:
+                    rechecked = await verify_summary(verified.answer, "research:verify-retained")
+                except PortError as error:
+                    if error.code is AgentErrorCode.CANCELLED:
+                        raise
+                    errors.append(_error_record("research:summary:coverage", "research.control", error, occurred_at=_now()))
+                else:
+                    if rechecked.answers_all_parts:
+                        verified = rechecked
             summary = verified.answer
             summary_verified = bool(summary) and (verified.answers_all_parts if not claims else not verified.rejected)
             if not claims and summary:
                 cited_entries = [entry for entry in entries if entry.source_id in verified.labels]
                 if verified.answers_all_parts:
                     coverage = coverage.model_copy(update={"unresolved_sub_questions": []})
-            if verified.rejected:
+            if omitted_segments or verified.rejected:
                 errors.append(_error_record("research:summary:unsupported", "research.control",
                     PortError(AgentErrorCode.VALIDATION_ERROR, "Unsupported summary claims were omitted"), occurred_at=_now()))
         except PortError as error:

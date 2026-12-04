@@ -4,17 +4,19 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 
+import pytest
+
 from profile_helpers import copy_profile, make_v2_context, rewrite_profile, run
 
-from agent_core.models import ConversationTopic, RunIntent
-from agent_core.profile import chunk_document, load_profile_source
+from agent_core.models import ConversationTopic, RunIntent, RunStatus
+from agent_core.profile import CanonicalProfileRepository, chunk_document, load_profile_source
 from agent_core.profile.detection import (
     ProfileIdentity, detect_question_language, is_owner_profile_question, mentions_owner, owner_name_tokens,
 )
 from agent_core.profile.policy import evaluate_policy, policy_only_answer
 from agent_core.profile.retrieval import ProfileRetriever
 from agent_core.profile.runner import (
-    build_profile_system_prompt, build_profile_user_prompt, plan_profile_query, visitor_identity_outcome,
+    build_profile_system_prompt, build_profile_user_prompt, plan_profile_query, run_profile_rag, visitor_identity_outcome,
 )
 from agent_core.profile.validation import EvidenceEntry
 from agent_core.routing import route_for_context
@@ -133,3 +135,54 @@ def test_routing_prompts_and_visitor_copy_use_source_identity(tmp_path) -> None:
     assert "Riley Example" in outcome.answer and "Sample" not in outcome.answer
     index = ProfileRetriever().index_for(document)
     assert index.owner_tokens == frozenset({"riley", "example"})
+
+
+class _NoGeneration:
+    async def complete(self, *args, **kwargs):
+        pytest.fail("A published overview must not depend on a model response")
+
+
+@pytest.mark.parametrize("question", [
+    "Riley Example kimdir?", "Riley Example hakkında bilgi ver.",
+    "Riley Example’ı tanıt.", "Who is Riley Example?", "Ben kimim?",
+])
+def test_owner_overview_uses_public_source_without_generation(tmp_path, question) -> None:
+    directory = tmp_path / "source"
+    _document(tmp_path, "Riley Example", "Riley", directory.name)
+    rewrite_profile(directory, lambda content: content["sections"][0]["notes"].append("Internal evidence annotation"))
+    repository = CanonicalProfileRepository(directory)
+    document = repository.current_document()
+    identity = ProfileIdentity.from_document(document)
+    context = make_v2_context(question, snapshot=document.snapshot)
+    route = run(route_for_context(context, profile_identity=identity))
+
+    result = run(run_profile_rag(context, route, model=_NoGeneration(), knowledge=repository))
+
+    assert result.outcome.status is RunStatus.COMPLETED
+    assert result.outcome.usage.model_calls == 0
+    assert result.outcome.profile_snapshot == document.snapshot
+    assert "> Riley Example develops documented demonstration applications." in result.outcome.answer
+    assert "Internal evidence annotation" not in result.outcome.answer
+    assert [citation.url for citation in result.outcome.citations] == ["/about#overview"]
+
+
+@pytest.mark.parametrize(("question", "hidden_overview"), [
+    ("Riley Example maaşı ne?", False),
+    ("Riley Example hakkında bilgi ver.", True),
+    ("Morgan Demo hakkında bilgi ver.", False),
+])
+def test_owner_overview_never_substitutes_hidden_or_unrelated_information(tmp_path, question, hidden_overview) -> None:
+    directory = tmp_path / "source"
+    _document(tmp_path, "Riley Example", "Riley", directory.name)
+    if hidden_overview:
+        rewrite_profile(directory, lambda content: content["sections"][0].update(retrievable=False))
+    repository = CanonicalProfileRepository(directory)
+    document = repository.current_document()
+    identity = ProfileIdentity.from_document(document)
+    context = make_v2_context(question, snapshot=document.snapshot)
+    route = run(route_for_context(context, profile_identity=identity))
+
+    result = run(run_profile_rag(context, route, model=_NoGeneration(), knowledge=repository))
+
+    assert "develops documented demonstration applications" not in (result.outcome.answer or "")
+    assert not result.outcome.citations

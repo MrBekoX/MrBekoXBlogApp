@@ -549,13 +549,13 @@ def profile_route_signal(context: ExecutionContext, *, profile_identity: Profile
         return None
     if context.conversation_topic is None and legacy in (RunIntent.PROJECTS, RunIntent.CONTENT_SUGGESTION):
         return None
-    # The folded Turkish post reference disambiguates an explicit article
-    # research request that otherwise matches only a named profile project.
+    # An explicit article research request beats a project-name-only match.
+    # In an explicit post reference, a weak author term can refer to the article.
+    has_post_reference = bool(_ARTICLE_POST_REFERENCE.search(_folded(question)))
     if (
         article_bound and context.mode_preference is ModePreference.DEEP_RESEARCH
-        and _ARTICLE_POST_REFERENCE.search(_folded(question))
         and legacy is not RunIntent.PROFILE
-        and not mentions_owner(question, allow_weak=False, identity=profile_identity)
+        and not mentions_owner(question, allow_weak=not has_post_reference, identity=profile_identity)
         and not has_profile_privacy_signal(question, identity=profile_identity)
     ):
         return None

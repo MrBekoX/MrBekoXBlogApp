@@ -7,11 +7,17 @@ EC2, with role-separated broker identities and the EC2 preflight/runbook.
 
 Copy `.env.example` to `.env` and configure the actual database, broker, JWT,
 admin, internal-service and provider settings locally. Set `PUBLIC_AUTHOR_NAME` to the approved public author name; the local frontend
-build uses `http://localhost:FRONTEND_PORT` as its site origin. Existing `.env` values
-are not changed by this preparation. `AGENT_LLM_MODEL` is explicit; embeddings
-use OpenAI `text-embedding-3-small` with 1536 dimensions. A separate
-`AGENT_EMBEDDING_API_KEY` is required when the LLM is not using OpenAI. The stack has no demo model provider or JSON vector fallback. Its tracked
-canonical author bundle in the code image is a development/test fixture. Both
+build uses `http://localhost:FRONTEND_PORT` as its site origin.
+
+Enter your OpenAI project key in `AGENT_LLM_API_KEY`. At the default OpenAI
+endpoint, the worker defaults to `gpt-6-luna` through the Responses API. With
+both base URLs set to the official OpenAI endpoint, one project key can also
+authenticate `text-embedding-3-small` with 1536 dimensions. A custom generation
+or embedding endpoint requires `AGENT_EMBEDDING_API_KEY`. A custom generation
+endpoint also requires `AGENT_LLM_MODEL`. Set `AGENT_LLM_API_MODE` explicitly when
+selecting the API mode for another model. [OpenAI model catalog](https://developers.openai.com/api/docs/models)
+
+The tracked canonical author bundle in the code image is a development/test fixture. Both
 local and production runtimes require the approved private bundle mounted
 read-only through `AUTHOR_PROFILE_HOST_DIR`; missing folders are not created.
 Private bundles/sources and checkpoints are excluded from Docker build contexts

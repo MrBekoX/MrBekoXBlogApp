@@ -1,4 +1,5 @@
 docs/ai-agent-plan/source/** text eol=lf
+docker/backend/build-apng-ffmpeg.sh text eol=lf
 
 # Canonical yazar profili: content_hash ham byte uzerinden hesaplanir; satir sonu donusumu yapma.
 src/content/author-profile/** -text

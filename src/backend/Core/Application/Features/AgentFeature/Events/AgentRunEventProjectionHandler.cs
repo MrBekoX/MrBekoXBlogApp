@@ -249,7 +249,8 @@ public sealed class AgentRunEventProjectionHandler(
             if (pushResultJson is not null || pushMessage.Length > 0)
             {
                 var presentation = await presentationGuard.CheckAsync(
-                    new AgentRunResultContext(runId, run.ArticleId, pushResultJson ?? run.ResultJson, run.ContextSnapshotJson), ct);
+                    new AgentRunResultContext(runId, run.ArticleId, pushResultJson ?? run.ResultJson, run.ContextSnapshotJson,
+                        run.ArticleContentHash), ct);
                 if (!presentation.IsPresentable)
                 {
                     pushResultJson = null;

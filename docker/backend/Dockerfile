@@ -1,5 +1,5 @@
 # Build stage
-FROM mcr.microsoft.com/dotnet/sdk:10.0@sha256:747cbade5bfd918a175ac32f8f1d931edec2c7d0d5397a3de72eaef1ac1f66d2 AS build
+FROM mcr.microsoft.com/dotnet/sdk:10.0.404-noble@sha256:cf3f65c82e25016f002204a1940137934f5a368b4fa7084b6b744b08a4832eff AS build
 WORKDIR /src
 
 # Copy solution and project files (layer cached until .csproj changes)
@@ -26,13 +26,21 @@ COPY ["src/content/author-profile/source/", "src/content/author-profile/source/"
 WORKDIR "/src/src/backend/Presentation/API"
 RUN dotnet publish "API.csproj" -c Release -o /app/publish /p:UseAppHost=false
 
+# Build the constrained LGPL APNG decoder from verified upstream source.
+FROM mcr.microsoft.com/dotnet/sdk:10.0.404-noble@sha256:cf3f65c82e25016f002204a1940137934f5a368b4fa7084b6b744b08a4832eff AS apng-codec
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential ca-certificates curl pkg-config xz-utils zlib1g-dev \
+    && rm -rf /var/lib/apt/lists/*
+COPY ["docker/backend/build-apng-ffmpeg.sh", "/tmp/build-apng-ffmpeg.sh"]
+RUN bash /tmp/build-apng-ffmpeg.sh /opt/blogapp-ffmpeg
+
 # Runtime stage
-FROM mcr.microsoft.com/dotnet/aspnet:10.0@sha256:8af87eba5e7cdafb1514d7388be287365da97c132509e84dfe252ffd552398ca AS runtime
+FROM mcr.microsoft.com/dotnet/aspnet:10.0.15-noble@sha256:446dbac5f41166b69462c29c109999b5bfc893993c4fe112cfe4a25e953272c5 AS runtime
 WORKDIR /app
 
 # Install health check dependencies
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    curl \
+    curl zlib1g \
     && rm -rf /var/lib/apt/lists/*
 
 # Create non-root user for security
@@ -41,6 +49,9 @@ RUN groupadd -g 1001 appgroup && \
 
 # Copy published app
 COPY --from=build /app/publish .
+COPY --from=apng-codec /opt/blogapp-ffmpeg/bin/ffmpeg /usr/local/bin/ffmpeg
+COPY --from=apng-codec /opt/blogapp-ffmpeg/share/doc/blogapp-ffmpeg/ /usr/share/doc/blogapp-ffmpeg/
+COPY --from=apng-codec /tmp/build-apng-ffmpeg.sh /usr/share/doc/blogapp-ffmpeg/build-apng-ffmpeg.sh
 
 # Create uploads and DataProtection keys directories with proper ownership
 RUN mkdir -p /app/uploads/images /app/keys && \
@@ -59,5 +70,6 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=40s --retries=3 \
 # Set ASP.NET Core environment
 ENV ASPNETCORE_URLS=http://+:8080
 ENV ASPNETCORE_ENVIRONMENT=Production
+ENV BLOGAPP_FFMPEG_PATH=/usr/local/bin/ffmpeg
 
 ENTRYPOINT ["dotnet", "BlogApp.Presentation.Api.dll"]

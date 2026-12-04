@@ -204,8 +204,10 @@ public class AgentRunEventsSseSurfaceTests : IAsyncLifetime
         Assert.Contains("başka bir oturuma ait", error.DataJson);
     }
 
-    [Fact]
-    public async Task Events_SseStream_MasksWithdrawnArticleAnswerBodies()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Events_SseStream_MasksUnavailableArticleRevisionAnswerBodies(bool articleStillPublished)
     {
         var user = Guid.NewGuid();
         Guid runId;
@@ -215,14 +217,17 @@ public class AgentRunEventsSseSurfaceTests : IAsyncLifetime
                 Email = Guid.NewGuid().ToString("N") + "@example.com", PasswordHash = "test-only" };
             context.Users.Add(author); await context.SaveChangesAsync();
             var article = new BlogApp.Core.Domain.Entities.BlogPost { Title = "SSE source", Slug = Guid.NewGuid().ToString("N"),
-                Content = "withdrawn source", AuthorId = author.Id, Status = PostStatus.Draft };
+                Content = "withdrawn source", AuthorId = author.Id, Status = PostStatus.Published, ContentRevision = 1 };
             context.Posts.Add(article); await context.SaveChangesAsync();
             var run = await AgentB10TestHost.SeedRunAsync(context, ownerKey: $"u:{user:D}", articleId: article.Id, status: AgentRunStatus.Completed);
             runId = run.Id;
             await AgentB10TestHost.SeedAppliedEventAsync(context, runId, 1, "agent.run.progressed",
                 payloadJson: """{"event_sequence":1,"kind":"generation_delta","message":"withdrawn answer","detail":{"source":"withdrawn answer"}}""",
                 progressMessage: "withdrawn answer");
-            run.LastEventSequence = 1; await context.SaveChangesAsync();
+            run.LastEventSequence = 1;
+            article.ContentRevision += 1;
+            article.Status = articleStillPublished ? PostStatus.Published : PostStatus.Draft;
+            await context.SaveChangesAsync();
         }
         var cancellation = NewTestToken();
         await using var app = BuildSseHost(user);

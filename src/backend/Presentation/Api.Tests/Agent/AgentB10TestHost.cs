@@ -1,10 +1,14 @@
+using System.Globalization;
+using System.Text.Json;
 using BlogApp.Core.Application.Common.Interfaces.Data;
 using BlogApp.Core.Application.Common.Interfaces.Persistence;
 using BlogApp.Core.Application.Common.Interfaces.Services;
+using BlogApp.Core.Application.Features.AgentFeature.Services;
 using BlogApp.Core.Domain.Entities;
 using BlogApp.Core.Domain.Enums;
 using BlogApp.Infrastructure.Persistence;
 using BlogApp.Infrastructure.Persistence.Repositories;
+using Microsoft.EntityFrameworkCore;
 
 namespace BlogApp.Presentation.Api.Tests.Agent;
 
@@ -24,6 +28,10 @@ internal static class AgentB10TestHost
         string? selectedMode = null,
         DateTime? terminalAt = null)
     {
+        var article = articleId is { } id
+            ? await context.Posts.IgnoreQueryFilters().AsNoTracking().SingleOrDefaultAsync(post => post.Id == id)
+            : null;
+        var contentHash = article is null ? null : AgentArticleContentHash.Compute(article.Content);
         var run = new AgentRun
         {
             Id = runId ?? Guid.NewGuid(),
@@ -39,8 +47,14 @@ internal static class AgentB10TestHost
             BudgetProfile = "standard",
             SelectedMode = selectedMode,
             ArticleId = articleId,
+            ArticleContentHash = contentHash,
             ContextSnapshotReference = $"agent-run/{runId}/turn/1",
-            ContextSnapshotJson = """{"question":"B10 test sorusu"}""",
+            ContextSnapshotJson = JsonSerializer.Serialize(new
+            {
+                question = "B10 test sorusu",
+                article_revision = article?.ContentRevision.ToString(CultureInfo.InvariantCulture),
+                content_hash = contentHash,
+            }),
             DeadlineAt = DateTime.UtcNow.AddMinutes(10),
             AcceptedAt = DateTime.UtcNow.AddMinutes(-2),
             ResultJson = resultJson,

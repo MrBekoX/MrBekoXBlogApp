@@ -145,7 +145,7 @@ public sealed class GetAgentRunQueryHandler(
 
     private async Task<AgentRunResultDto> BuildResultAsync(Core.Domain.Entities.AgentRun run, CancellationToken cancellationToken)
     {
-        var context = new AgentRunResultContext(run.Id, run.ArticleId, run.ResultJson, run.ContextSnapshotJson);
+        var context = new AgentRunResultContext(run.Id, run.ArticleId, run.ResultJson, run.ContextSnapshotJson, run.ArticleContentHash);
         var presentation = await presentationGuard.CheckAsync(context, cancellationToken);
 
         if (!presentation.IsPresentable)

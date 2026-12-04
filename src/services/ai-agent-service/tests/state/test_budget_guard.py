@@ -12,7 +12,7 @@ import asyncio
 
 import pytest
 
-from agent_core.budget import BudgetGuard, BudgetPolicy, CallResult, PolicyBudgetStore
+from agent_core.budget import BudgetGuard, BudgetPolicy, CallResult, Deadline, PolicyBudgetStore
 from agent_core.errors import AgentErrorCode, PortError
 from agent_core.ports import BudgetKind
 from agent_core.ports.model import ModelUsage
@@ -132,6 +132,75 @@ def test_retry_bound_exhaustion_raises_last_error() -> None:
         with pytest.raises(PortError) as excinfo:
             await guard.guarded(action_id="search", kind=BudgetKind.WEB_SEARCH_CALL, call=always_fails)
         assert excinfo.value.code is AgentErrorCode.TIMEOUT
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("run_seconds", [1, 10])
+def test_model_retry_honors_provider_wait_within_deadline(monkeypatch, run_seconds):
+    async def scenario():
+        guard, store = _guard()
+        attempts = []
+        waits = []
+        error = PortError(AgentErrorCode.PROVIDER_ERROR, "Slow down", retryable=True, retry_after_seconds=3)
+
+        async def sleep(seconds):
+            state = await store.usage("run-a2")
+            assert not state.reserved
+            waits.append(seconds)
+
+        async def call(attempt):
+            attempts.append(attempt)
+            if attempt == 1:
+                raise error
+            return CallResult(value="answer", usage=ModelUsage(prompt_tokens=2, completion_tokens=3))
+
+        monkeypatch.setattr(asyncio, "sleep", sleep)
+        arguments = dict(action_id="answer", kind=BudgetKind.MODEL_CALL, call=call,
+                         token_estimate=100, deadline=Deadline(run_seconds))
+        if run_seconds < 3:
+            with pytest.raises(PortError) as caught:
+                await guard.guarded(**arguments)
+            assert caught.value is error
+            assert attempts == [1] and waits == []
+        else:
+            result = await guard.guarded(**arguments)
+            assert result.attempts == 2
+            assert attempts == [1, 2] and waits == [3]
+
+    asyncio.run(scenario())
+
+
+def test_cancelled_during_retry_wait_cannot_start_a_second_call(monkeypatch):
+    async def scenario():
+        guard, store = _guard()
+        attempts = []
+        events = []
+        cancelled = False
+
+        class Token:
+            def raise_if_cancelled(self):
+                if cancelled:
+                    raise PortError(AgentErrorCode.CANCELLED, "Cancelled during backoff")
+
+        async def sleep(_seconds):
+            nonlocal cancelled
+            cancelled = True
+
+        async def call(attempt):
+            attempts.append(attempt)
+            raise PortError(AgentErrorCode.PROVIDER_ERROR, "Slow down", retryable=True, retry_after_seconds=3)
+
+        monkeypatch.setattr(asyncio, "sleep", sleep)
+        with pytest.raises(PortError) as caught:
+            await guard.guarded(action_id="answer", kind=BudgetKind.MODEL_CALL, call=call, token_estimate=100,
+                                cancel=Token(), deadline=Deadline(10), events_sink=events)
+        assert caught.value.code is AgentErrorCode.CANCELLED
+        assert attempts == [1]
+        assert [event.outcome for event in events] == ["failed"]
+        state = await store.usage("run-a2")
+        assert state.committed == {BudgetKind.MODEL_CALL: 1}
+        assert not state.reserved
 
     asyncio.run(scenario())
 

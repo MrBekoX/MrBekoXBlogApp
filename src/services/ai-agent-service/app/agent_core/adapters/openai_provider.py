@@ -1,28 +1,22 @@
-"""OpenAI-uyumlu chat completions sağlayıcı adaptörü (streaming sözleşmesi).
+"""Streaming text generation over OpenAI Responses or compatible Chat Completions.
 
-``stream_complete`` SSE akışını okur: ``stream:true`` +
-``stream_options:{"include_usage":true}``. Her content delta ~0.4 sn'lik zaman
-bazlı birleştirmeden sonra ``on_delta``'ya bildirilir — token-başına bildirim
-YOKTUR (events.py sözleşmesi: parçalar birleştirilmiş chunk olarak akar; üst
-sınırı aşan chunk'ı bölmek çağıranın işidir). Son kullanım chunk'ındaki gerçek
-usage ile TAM ``ModelResponse`` döner.
-
-``complete`` uses the same SSE path without emitting deltas. Production always
-calls the configured remote provider; no scripted model responses are bundled.
-
-Hata sözleşmesi (ports.model): ``config_error`` — anahtar/model eksik (ayar
-katmanında); ``provider_error`` — HTTP/akış arızası (5xx/429 ``retryable``);
-``timeout`` — ağ zaman aşımı; ``cancelled`` — iptal sinyali.
+Both protocols share the bounded SSE transport, cancellation and batched deltas.
+Responses uses documented terminal events and reported usage. Chat Completions
+uses stop and DONE markers, and can estimate usage for compatible endpoints
+that omit token counts.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+import math
 import time
 from contextlib import suppress
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import dataclass
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 import httpx
@@ -30,7 +24,7 @@ import httpx
 from ..errors import AgentErrorCode, PortError
 from ..budget.guard import estimate_model_input_tokens
 from ..ports import CancellationToken, ModelRequest, ModelResponse, ModelUsage
-from .config import LlmProviderSettings
+from .config import DEFAULT_LLM_BASE_URL, LlmProviderSettings
 from ..telemetry import set_span_attributes, trace_operation
 
 __all__ = ["OpenAiModelProvider"]
@@ -44,6 +38,24 @@ DEFAULT_DELTA_FLUSH_INTERVAL_SECONDS = 0.4
 _ZERO_USAGE = ModelUsage(prompt_tokens=0, completion_tokens=0)
 MAX_STREAM_BYTES = 4 * 1024 * 1024
 MAX_EVENT_BYTES = 256 * 1024
+_MIN_RESPONSES_OUTPUT_TOKENS = 16
+_MAX_ERROR_BYTES = 8192
+_OPENAI_BILLING_LIMITS = frozenset({
+    "insufficient_quota",
+    "billing_hard_limit_reached",
+    "credit_balance_exhausted",
+    "organization_usage_limit_exceeded",
+    "organization_spend_limit_exceeded",
+    "project_spend_limit_exceeded",
+    "api_key_spend_limit_exceeded",
+})
+
+
+@dataclass(frozen=True)
+class _Completed:
+    model_name: str
+    usage: ModelUsage
+    text: str | None = None
 
 
 def _stream_error(message: str) -> PortError:
@@ -90,8 +102,67 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _retry_after_seconds(response: httpx.Response) -> float:
+    raw = response.headers.get("Retry-After")
+    if raw:
+        try:
+            seconds = float(raw)
+        except ValueError:
+            try:
+                retry_at = parsedate_to_datetime(raw)
+                # Obsolete asctime HTTP-dates omit the zone and still denote UTC.
+                if retry_at.tzinfo is None:
+                    retry_at = retry_at.replace(tzinfo=timezone.utc)
+                seconds = (retry_at - _utcnow()).total_seconds()
+            except (ValueError, OverflowError):
+                return 0.0
+        if math.isfinite(seconds):
+            return max(0.0, seconds)
+        if seconds == math.inf and raw.strip().isascii() and raw.strip().isdigit():
+            return math.inf
+    return 0.0
+
+
+async def _openai_error_labels(response: httpx.Response) -> set[str]:
+    body = bytearray()
+    try:
+        async for chunk in response.aiter_bytes(chunk_size=_MAX_ERROR_BYTES):
+            if len(body) + len(chunk) > _MAX_ERROR_BYTES:
+                return set()
+            body.extend(chunk)
+        decoded = json.loads(body)
+    except (ValueError, RecursionError, httpx.HTTPError):
+        return set()
+    error = decoded.get("error") if isinstance(decoded, dict) else None
+    if not isinstance(error, dict):
+        return set()
+    return {label for label in (error.get("type"), error.get("code")) if isinstance(label, str)}
+
+
+async def _provider_status_error(response: httpx.Response, *, official_openai: bool) -> PortError:
+    status = response.status_code
+    message = f"Provider returned HTTP {status}"
+    retryable = status == 429 or status >= 500
+    uncertain = False
+    delay = None
+    if official_openai:
+        labels = await _openai_error_labels(response) if status in {429, 503} else set()
+        if status == 429 and labels & _OPENAI_BILLING_LIMITS:
+            message = "OpenAI quota or spend limit reached"
+            retryable = False
+        elif status == 429 or (status == 503 and labels & {"server_is_overloaded", "slow_down"}):
+            retryable = True
+            delay = _retry_after_seconds(response)
+        elif status >= 500:
+            # A gateway or server failure can arrive after generation was accepted.
+            retryable = False
+            uncertain = True
+    return PortError(AgentErrorCode.PROVIDER_ERROR, message, port="OpenAiModelProvider",
+                     retryable=retryable, usage_uncertain=uncertain, retry_after_seconds=delay)
+
+
 class OpenAiModelProvider:
-    """OpenAI-uyumlu chat completions istemcisi; ``ModelProvider`` portunu karşılar."""
+    """Streaming model port for OpenAI Responses and Chat Completions."""
 
     def __init__(
         self,
@@ -153,9 +224,7 @@ class OpenAiModelProvider:
         """SSE akışını okur; birleştirilmiş chunk'ları ``on_delta`` ile bildirir.
 
         Raises:
-            PortError: ``cancelled`` — iptal sinyali; ``timeout`` — ağ zaman
-                aşımı; ``provider_error`` — HTTP/akış arızası (5xx/429
-                ``retryable=True``).
+            PortError: Cancellation, timeout, or a classified HTTP/stream failure.
         """
         if cancel is not None:
             cancel.raise_if_cancelled()
@@ -184,6 +253,10 @@ class OpenAiModelProvider:
     ) -> ModelResponse:
 
         body = self._build_body(request)
+        responses = self._settings.api_mode == "responses"
+        endpoint = "responses" if responses else "chat/completions"
+        base_url = self._settings.base_url.rstrip("/")
+        official_openai = base_url == DEFAULT_LLM_BASE_URL
         headers = {
             "Authorization": f"Bearer {self._settings.api_key}",
             "Content-Type": "application/json",
@@ -198,100 +271,72 @@ class OpenAiModelProvider:
         pieces: list[str] = []
         buffer: list[str] = []
         last_flush = self._clock()
-        usage = _ZERO_USAGE
-        model_name = self._settings.model
-        done = finished = False
+        completion: _Completed | None = None
+        headers_received = False
 
         try:
             client = self._ensure_client()
             async with client.stream(
                 "POST",
-                f"{self._settings.base_url.rstrip('/')}/chat/completions",
+                f"{base_url}/{endpoint}",
                 json=body,
                 headers=headers,
                 timeout=timeout,
             ) as response:
+                headers_received = True
                 if not 200 <= response.status_code < 300:
-                    raise PortError(
-                        AgentErrorCode.PROVIDER_ERROR,
-                        f"Provider returned HTTP {response.status_code}",
-                        port="OpenAiModelProvider",
-                        retryable=response.status_code == 429 or response.status_code >= 500,
-                    )
+                    raise await _provider_status_error(response, official_openai=official_openai)
                 if response.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "text/event-stream":
                     raise _stream_error("Provider did not return an SSE response")
-                async for data in _sse_events(response):
+                events = _responses_events(response) if responses else self._chat_events(response)
+                async for event in events:
                     if cancel is not None:
                         cancel.raise_if_cancelled()
-                    if data.strip() == "[DONE]":
-                        done = True
-                        break
-                    try:
-                        chunk = json.loads(data)
-                    except ValueError:
-                        raise _stream_error("Provider stream contains invalid JSON") from None
-                    if not isinstance(chunk, dict) or "error" in chunk:
-                        raise _stream_error("Provider returned an invalid or failed stream event")
-                    model_name = str(chunk.get("model") or model_name)
-                    chunk_usage = _extract_usage(chunk)
-                    if chunk_usage is not None:
-                        usage = chunk_usage
-                    choices = chunk.get("choices")
-                    if not isinstance(choices, list) or len(choices) > 1:
-                        raise _stream_error("Provider returned an invalid choice collection")
-                    if choices:
-                        choice = choices[0]
-                        if not isinstance(choice, dict) or not isinstance(choice.get("delta"), dict):
-                            raise _stream_error("Provider returned an invalid choice")
-                        reason = choice.get("finish_reason")
-                        if reason is not None:
-                            if finished or reason != "stop":
-                                raise _stream_error("Provider completion was truncated, filtered, or unsupported")
-                            finished = True
-                        elif finished:
-                            raise _stream_error("Provider returned content after completion")
-                    piece = _extract_delta_text(chunk)
-                    if piece:
-                        pieces.append(piece)
-                        buffer.append(piece)
+                    if isinstance(event, _Completed):
+                        completion = event
+                        continue
+                    if event:
+                        pieces.append(event)
+                        buffer.append(event)
                         now = self._clock()
                         if (now - last_flush) >= self._delta_flush_interval:
                             await on_delta("".join(buffer))
                             buffer.clear()
                             last_flush = now
-        except httpx.TimeoutException as error:
-            raise PortError(
-                AgentErrorCode.TIMEOUT,
-                "Provider request timed out",
-                port="OpenAiModelProvider",
-                retryable=not pieces,
-                usage_uncertain=True,
-            ) from None
         except httpx.HTTPError as error:
+            timeout_error = isinstance(error, httpx.TimeoutException)
+            pre_send = not headers_received and isinstance(
+                error, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+            )
+            retryable = pre_send if official_openai else not pieces
             raise PortError(
-                AgentErrorCode.PROVIDER_ERROR,
-                "Provider transport request failed",
+                AgentErrorCode.TIMEOUT if timeout_error else AgentErrorCode.PROVIDER_ERROR,
+                "Provider request timed out" if timeout_error else "Provider transport request failed",
                 port="OpenAiModelProvider",
-                retryable=not pieces,
-                usage_uncertain=True,
+                retryable=retryable,
+                usage_uncertain=not (official_openai and pre_send),
+                retry_after_seconds=0.0 if official_openai and retryable else None,
             ) from None
 
-        if not done or not finished:
-            raise _stream_error("Provider stream ended before a complete stop event and DONE marker")
+        if completion is None:
+            raise _stream_error("Provider stream ended before completion")
         text = "".join(pieces)
+        if completion.text is not None and completion.text != text:
+            raise _stream_error("Provider completion does not match its streamed text")
         if not text.strip():
             raise _stream_error("Provider returned an empty completion")
         if buffer:
             await on_delta("".join(buffer))
             buffer.clear()
 
-        estimated = usage.total_tokens == 0
+        usage = completion.usage
+        estimated = not responses and usage.total_tokens == 0
         if estimated:
             usage = ModelUsage(prompt_tokens=estimate_model_input_tokens(request),
                                completion_tokens=len(text.encode("utf-8")))
         return ModelResponse(
             text=text,
-            model_name=model_name,
+            model_name=completion.model_name,
             usage=usage,
             usage_estimated=estimated,
             finished_at=_utcnow(),
@@ -304,7 +349,40 @@ class OpenAiModelProvider:
             self._client = httpx.AsyncClient()
         return self._client
 
+    async def _chat_events(self, response: httpx.Response) -> AsyncIterator[str | _Completed]:
+        usage = _ZERO_USAGE
+        model_name = self._settings.model
+        finished = False
+        async for data in _sse_events(response):
+            if data.strip() == "[DONE]":
+                if not finished:
+                    raise _stream_error("Provider stream ended before a complete stop event")
+                yield _Completed(model_name, usage)
+                return
+            chunk = _decode_event(data)
+            model_name = str(chunk.get("model") or model_name)
+            chunk_usage = _extract_usage(chunk)
+            if chunk_usage is not None:
+                usage = chunk_usage
+            choices = chunk.get("choices")
+            if not isinstance(choices, list) or len(choices) > 1:
+                raise _stream_error("Provider returned an invalid choice collection")
+            if choices:
+                choice = choices[0]
+                if not isinstance(choice, dict) or not isinstance(choice.get("delta"), dict):
+                    raise _stream_error("Provider returned an invalid choice")
+                reason = choice.get("finish_reason")
+                if reason is not None:
+                    if finished or reason != "stop":
+                        raise _stream_error("Provider completion was truncated, filtered, or unsupported")
+                    finished = True
+                elif finished:
+                    raise _stream_error("Provider returned content after completion")
+            yield _extract_delta_text(chunk)
+
     def _build_body(self, request: ModelRequest) -> dict[str, Any]:
+        if self._settings.api_mode == "responses":
+            return self._build_responses_body(request)
         messages: list[dict[str, str]] = []
         if request.system:
             messages.append({"role": "system", "content": request.system})
@@ -318,7 +396,9 @@ class OpenAiModelProvider:
             body["stream_options"] = {"include_usage": True}
         if request.max_output_tokens is not None:
             body[self._settings.output_token_parameter] = request.max_output_tokens
-        if request.temperature is not None:
+        if self._settings.reasoning_effort is not None:
+            body["reasoning_effort"] = self._settings.reasoning_effort
+        if request.temperature is not None and self._settings.reasoning_effort in {None, "none"}:
             if not self._settings.supports_temperature:
                 raise PortError(
                     AgentErrorCode.CONFIG_ERROR,
@@ -327,6 +407,89 @@ class OpenAiModelProvider:
                 )
             body["temperature"] = request.temperature
         return body
+
+    def _build_responses_body(self, request: ModelRequest) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "model": self._settings.model,
+            "input": request.prompt,
+            "stream": True,
+            "store": False,
+        }
+        if request.system:
+            body["instructions"] = request.system
+        if request.max_output_tokens is not None:
+            if request.max_output_tokens < _MIN_RESPONSES_OUTPUT_TOKENS:
+                raise PortError(
+                    AgentErrorCode.BUDGET_EXHAUSTED,
+                    "The remaining output budget is below the Responses API minimum.",
+                    port="OpenAiModelProvider",
+                )
+            body["max_output_tokens"] = request.max_output_tokens
+        if self._settings.reasoning_effort is not None:
+            body["reasoning"] = {"effort": self._settings.reasoning_effort}
+        if (
+            request.temperature is not None
+            and self._settings.reasoning_effort == "none"
+            and self._settings.supports_temperature
+        ):
+            body["temperature"] = request.temperature
+        return body
+
+
+def _decode_event(data: str) -> dict[str, Any]:
+    try:
+        event = json.loads(data)
+    except ValueError:
+        raise _stream_error("Provider stream contains invalid JSON") from None
+    if not isinstance(event, dict) or "error" in event:
+        raise _stream_error("Provider returned an invalid or failed stream event")
+    return event
+
+
+async def _responses_events(response: httpx.Response) -> AsyncIterator[str | _Completed]:
+    async for data in _sse_events(response):
+        event = _decode_event(data)
+        kind = event.get("type")
+        if not isinstance(kind, str):
+            raise _stream_error("Provider returned an untyped Responses event")
+        if kind in {"error", "response.failed", "response.incomplete"} or kind.startswith("response.refusal."):
+            raise _stream_error("Provider response failed, was incomplete, or was refused")
+        if kind == "response.output_text.delta":
+            piece = event.get("delta")
+            if not isinstance(piece, str):
+                raise _stream_error("Provider returned a nontext content delta")
+            yield piece
+        elif kind == "response.completed":
+            yield _completed_response(event.get("response"))
+            return
+
+
+def _completed_response(response: Any) -> _Completed:
+    if not isinstance(response, dict) or response.get("status") != "completed":
+        raise _stream_error("Provider returned an invalid Responses terminal state")
+    model_name = response.get("model")
+    output = response.get("output")
+    if not isinstance(model_name, str) or not model_name or not isinstance(output, list):
+        raise _stream_error("Provider returned invalid Responses metadata")
+
+    text_parts: list[str] = []
+    for item in output:
+        if not isinstance(item, dict):
+            raise _stream_error("Provider returned an invalid output item")
+        if item.get("type") == "reasoning":
+            continue
+        content = item.get("content")
+        if item.get("type") != "message" or item.get("role") != "assistant" or not isinstance(content, list):
+            raise _stream_error("Provider returned an unsupported output item")
+        for part in content:
+            if not isinstance(part, dict) or part.get("type") != "output_text" or not isinstance(part.get("text"), str):
+                raise _stream_error("Provider returned an unsupported content part")
+            text_parts.append(part["text"])
+
+    usage = _extract_usage(response, input_key="input_tokens", output_key="output_tokens")
+    if usage is None or usage.total_tokens == 0:
+        raise _stream_error("Provider did not report Responses token usage")
+    return _Completed(model_name, usage, "".join(text_parts))
 
 
 def _extract_delta_text(chunk: dict[str, Any]) -> str:
@@ -344,7 +507,9 @@ def _extract_delta_text(chunk: dict[str, Any]) -> str:
     return content if isinstance(content, str) else ""
 
 
-def _extract_usage(chunk: dict[str, Any]) -> ModelUsage | None:
+def _extract_usage(
+    chunk: dict[str, Any], *, input_key: str = "prompt_tokens", output_key: str = "completion_tokens",
+) -> ModelUsage | None:
     """Kullanım chunk'ını (``include_usage``) ``ModelUsage``'a çevirir; yoksa ``None``."""
 
     usage = chunk.get("usage")
@@ -352,9 +517,9 @@ def _extract_usage(chunk: dict[str, Any]) -> ModelUsage | None:
         if usage is None:
             return None
         raise _stream_error("Provider returned invalid usage")
-    if any(type(usage.get(key)) is not int or usage[key] < 0 for key in ("prompt_tokens", "completion_tokens")):
+    if any(type(usage.get(key)) is not int or usage[key] < 0 for key in (input_key, output_key)):
         raise _stream_error("Provider returned invalid token counts")
     return ModelUsage(
-        prompt_tokens=int(usage.get("prompt_tokens") or 0),
-        completion_tokens=int(usage.get("completion_tokens") or 0),
+        prompt_tokens=usage[input_key],
+        completion_tokens=usage[output_key],
     )

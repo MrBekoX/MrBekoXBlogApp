@@ -106,6 +106,42 @@ def test_article_reference_keeps_article_flow_even_with_author_mention() -> None
     assert decision.intent is not RunIntent.PROFILE
 
 
+@pytest.mark.parametrize("question", [
+    "Bu yazıdaki Claude Code Plan Mode ne işe yarıyor? Resmî Claude Code belgelerine dayanarak açıkla.",
+    "Bu yazıda Claude Code Plan Mode nasıl çalışıyor? Resmî belgelere dayanarak açıkla.",
+    "How does Claude Code Plan Mode work in this article? Cite the official documentation.",
+], ids=["turkish-relative-locative", "turkish-locative", "english-control"])
+def test_explicit_article_research_is_not_overridden_by_a_standalone_profile_project_alias(question):
+    identity = ProfileIdentity("Sample Author", ("Sample Author",), ("Claude Code",))
+    context = make_context(question=question, article_id="post-1", mode_preference="deep_research",
+        conversation_topic=ConversationTopic.AUTO, profile_snapshot=SNAPSHOT)
+
+    decision = run(route_for_context(context, profile_identity=identity))
+
+    assert decision.selected_mode is AgentMode.DEEP_RESEARCH
+    assert decision.intent is RunIntent.RESEARCH
+    assert decision.source_scope is SourceScope.ARTICLE_AND_WEB
+    assert decision.needs_web is True
+
+
+@pytest.mark.parametrize(("question", "intent", "scope"), [
+    ("Bu yazıdaki blog sahibinin telefon numarası nedir?", RunIntent.PROFILE, SourceScope.PROFILE),
+    ("Bu yazıdaki Sample Author hangi üniversitede okudu?", RunIntent.PROFILE, SourceScope.PROFILE),
+    ("Bu yazıdaki Claude Code projesinin ekip üyesinin telefon numarası nedir?", RunIntent.PROFILE, SourceScope.PROFILE),
+    ("Ben kimim? Bu yazıdaki Claude Code hakkında bilgi ver.", RunIntent.GENERAL, SourceScope.GENERAL),
+], ids=["strong-owner-privacy", "canonical-owner", "alias-sensitive-privacy", "visitor-identity"])
+def test_explicit_article_research_preserves_owner_and_visitor_privacy(question, intent, scope):
+    identity = ProfileIdentity("Sample Author", ("Sample Author",), ("Claude Code",))
+    context = make_context(question=question, article_id="post-1", mode_preference="deep_research",
+        conversation_topic=ConversationTopic.AUTO, profile_snapshot=SNAPSHOT)
+
+    decision = run(route_for_context(context, profile_identity=identity))
+
+    assert decision.intent is intent
+    assert decision.source_scope is scope
+    assert decision.needs_web is False
+
+
 def test_weak_author_alias_does_not_hijack_article_bound_questions() -> None:
     article = decide("Yazar CQRS'i nasıl kullanıyor?", article_id="post-1")
     general = decide("Yazar hangi üniversitede okudu?")

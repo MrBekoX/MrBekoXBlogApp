@@ -41,7 +41,8 @@ _IMPLEMENTATION = r"\b(?:implement\w*|uygulama\w*|somut\w*)\b"
 _LAYER = r"\b(?:application|domain|core|infrastructure|persistence|kalicilik|altyapi|katman\w*)\b"
 
 _FEATURES = (
-    ("CLAUDE.md", r"(?<![\w.])claude\.md(?![\w.])", r"\b(?:instruction\w*|talimat\w*|yonerge\w*|guidance|kural\w*)\b"),
+    ("CLAUDE.md", r"(?<![\w.])claude\.md(?![\w.])", r"\b(?:instruction\w*|talimat\w*|yonerge\w*|guidance|"
+                                                       r"rules?|kural\w*|(?:project|persistent|always[- ]on) context|proje baglam\w*)\b"),
     ("Skills", r"\bskills?\b", r"\b(?:workflow\w*|knowledge|on[- ]demand|reus\w*|is akis\w*|bilgi\w*|uzman\w*)\b"),
     ("hooks", r"\bhooks?\b", r"\b(?:events?|automat\w*|trigger\w*|deterministic|olay\w*|tetik\w*|otomati\w*)\b"),
     ("MCP", r"\bmcp\b", r"\b(?:external|tools?|data|harici|dis|arac\w*|veri\w*)\b"),

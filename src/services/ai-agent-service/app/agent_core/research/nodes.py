@@ -81,6 +81,7 @@ from .planning import (
     build_sub_questions, claim_search_text, extract_claims, is_article_comparison_question, is_article_review_question, iter_sentences,
     question_refinements,
 )
+from .repository_comparison import build_documented_repository_comparison
 from .requirements import ResearchRequirement, is_conditional_evidence_question, research_requirements, uncovered_requirements
 from .semantic import semantic_coverage, verify_relations
 from .report import (
@@ -850,6 +851,30 @@ def _article_comparison_sources(state: ResearchState) -> list[GroundingEvidence]
             if snapshot.content[claim.char_start:claim.char_end] == claim.text][:3]
 
 
+def _documented_repository_proof(state: ResearchState, deps: ResearchDeps) -> tuple[str, list[SourceLedgerEntry]] | None:
+    context = state["context"]
+    article = state.get("snapshot")
+    documents = _comparison_documents(context.question)
+    if article is None or not documents:
+        return None
+    texts: dict[str, str] = {}
+    entries: dict[str, SourceLedgerEntry] = {}
+    for entry in state.get("sources") or []:
+        url = _document_url(entry.final_url)
+        if url in documents and (text := _verified_source_text(deps, context.run_id, entry)):
+            texts[url], entries[url] = text, entry
+    if not documents <= texts.keys():
+        return None
+    proof = build_documented_repository_comparison(context.question, context.language, article.content, texts)
+    if proof is None or not proof.answer.strip() or len(proof.answer) > 6000 or not proof.article_quotes or not proof.web_quotes:
+        return None
+    if any(not quote or quote not in article.content for quote in proof.article_quotes):
+        return None
+    if any(url not in texts or not quote or quote not in texts[url] for url, quote in proof.web_quotes):
+        return None
+    return proof.answer, [entries[url] for url in dict.fromkeys(url for url, _ in proof.web_quotes)]
+
+
 def build_research_user_prompt(
     state: ResearchState, question_sources: tuple[GroundingEvidence, ...] | None = None,
 ) -> str:
@@ -976,6 +1001,8 @@ def make_report(deps: ResearchDeps) -> Callable[[ResearchState], Any]:
         context = state["context"]
         await _publish(deps.progress, context.run_id, ProgressKind.GENERATION_STARTED, "rapor üretiliyor")
         web_question = _uses_question_evidence(state)
+        if web_question and _documented_repository_proof(state, deps) is not None:
+            return {"draft_summary": ""}
         question_sources = tuple(source for _, source in _question_sources(state, deps)) if web_question else None
         article_sources = tuple(_article_comparison_sources(state)) if web_question else ()
         if question_sources is not None and not question_sources:
@@ -1099,6 +1126,7 @@ def make_control(deps: ResearchDeps) -> Callable[[ResearchState], Any]:
             source_evidence = [source for _, source in question_passages] + article_sources
         source_roles = {source.label: source.role for source in source_evidence}
         missing_parts = [part.text for part in requirements]
+        documented = _documented_repository_proof(state, deps) if article_comparison else None
 
         async def verify_summary(answer: str, action_id: str):
             return await verify_answer(answer=answer, question=context.question, evidence=source_evidence,
@@ -1133,7 +1161,7 @@ def make_control(deps: ResearchDeps) -> Callable[[ResearchState], Any]:
                 verified = await repair_summary()
             omitted_segments = bool(verified.rejected)
             missing_parts = uncovered_requirements(requirements, verified.part_claims, source_roles, verified.claims)
-            if not repaired_once and requirements and question_passages and missing_parts:
+            if documented is None and not repaired_once and requirements and question_passages and missing_parts:
                 try:
                     repaired = await repair_summary()
                     remaining = uncovered_requirements(requirements, repaired.part_claims, source_roles, repaired.claims)
@@ -1181,6 +1209,9 @@ def make_control(deps: ResearchDeps) -> Callable[[ResearchState], Any]:
             summary = ""
             errors.append(_error_record("research:summary:verification", "research.control", error, occurred_at=_now()))
 
+        if documented is not None:
+            summary, cited_entries = documented
+            summary_verified, article_context_used = True, True
         if (web_question and question_passages and not requirements and not summary
                 and is_conditional_evidence_question(context.question)):
             fresh = merge_usage_events(list(state.get("usage_events") or []), deps.guard.recorded_events)

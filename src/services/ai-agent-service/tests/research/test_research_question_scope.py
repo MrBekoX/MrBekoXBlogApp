@@ -3,14 +3,18 @@
 import asyncio
 import json
 from datetime import datetime, timezone
+from types import SimpleNamespace
 
 import pytest
 
 from agent_core.grounding import split_answer
 from agent_core.models import ArticleSnapshot, BudgetProfile, ExecutionContext, RunStatus, compute_content_hash
 from agent_core.ports import ModelResponse, ModelUsage, WebSearchResult
+from agent_core.research.models import SourceLedgerEntry
+from agent_core.research.nodes import _documented_repository_proof
 from agent_core.research.planning import build_sub_questions, extract_claims, is_article_comparison_question, is_article_review_question
 from agent_core.research.runner import run_deep_research
+from agent_core.state.artifacts import InMemoryArtifactStore
 from agent_core.web.fetch import HttpFetcher
 from agent_core.web.models import FetchedContent
 from agent_core.web.settings import WebToolSettings
@@ -126,6 +130,34 @@ def test_compare_an_article_approach_requires_article_evidence_but_two_web_conce
     assert not is_article_comparison_question(
         "Bu yazıdaki Claude Code Plan Mode ile Accept Edits modlarını dosya düzenleme izinleri açısından karşılaştır. "
         "Her modda Claude kaynak dosyalarını düzenleyebilir mi? Resmî Claude Code izin belgelerine dayan.")
+
+
+@pytest.mark.parametrize("issue", [None, "wrong-article-quote", "wrong-web-quote", "source-hash-drift"])
+def test_documented_comparison_requires_exact_verified_articles_and_web_bindings(monkeypatch, issue):
+    article = snapshot("The article distinguishes Application repository interfaces from Persistence implementations.")
+    run_id = "documented-repository-proof"
+    artifacts = InMemoryArtifactStore()
+    sources = []
+    documents = official_documentation_urls(ONION_QUESTION)
+    assert len(documents) == 2
+    quote = "The application uses dependency injection to connect an interface to a concrete infrastructure implementation."
+    for index, url in enumerate(documents):
+        text = f"{quote} Source edition {index + 1}."
+        artifact = artifacts.put(run_id, "source_page", text, created_at=article.fetched_at)
+        content_hash = compute_content_hash("different material" if issue == "source-hash-drift" and index == 0 else text)
+        sources.append(SourceLedgerEntry(source_id=f"official-{index}", url=url, final_url=url,
+            accessed_at=article.fetched_at, content_hash=content_hash, artifact_id=artifact.artifact_id))
+    proof = SimpleNamespace(answer="Comparison from verified sources.",
+        article_quotes=("Absent article quote" if issue == "wrong-article-quote" else article.content,),
+        web_quotes=((documents[0], "Absent official quote" if issue == "wrong-web-quote" else quote),))
+    monkeypatch.setattr("agent_core.research.nodes.build_documented_repository_comparison", lambda *args: proof)
+    context = SimpleNamespace(question=ONION_QUESTION, run_id=run_id, language="tr")
+    result = _documented_repository_proof({"context": context, "snapshot": article, "sources": sources},
+                                         SimpleNamespace(tasks=SimpleNamespace(artifacts=artifacts)))
+    if issue is None:
+        assert result == (proof.answer, [sources[0]])
+    else:
+        assert result is None
 
 
 @pytest.mark.parametrize(("question", "supports_question", "answers_all_parts", "earlier_boilerplate", "discarded_extra"), [

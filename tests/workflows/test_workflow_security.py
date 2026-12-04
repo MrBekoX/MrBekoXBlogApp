@@ -137,11 +137,13 @@ class WorkflowSecurityTests(unittest.TestCase):
         self.assertNotIn("if", artifact)
         self.assertEqual(artifact["with"]["path"], "${{ runner.temp }}/release-manifest.json")
 
-    def test_local_builder_cannot_publish_and_legacy_workflow_is_absent(self):
+    def test_public_workflows_do_not_require_the_private_deployment_tree(self):
+        for path in sorted([*WORKFLOWS.glob("*.yml"), *WORKFLOWS.glob("*.yaml")]):
+            with self.subTest(workflow=path.name):
+                self.assertNotRegex(path.read_text(encoding="utf-8"), r"(?<![\w.-])deploy[/\\]")
+
+    def test_legacy_workflow_is_absent_and_private_contexts_are_ignored(self):
         self.assertFalse((WORKFLOWS / "ci-cd.yml").exists())
-        script = (ROOT / "deploy/deploy-to-hub.ps1").read_text()
-        self.assertIn("if ($Push) { throw", script)
-        self.assertNotRegex(script, r"docker\s+(login|push)\b|@\('push'")
         for path in ("private/publication-probe.env", "feature-prompts/source.md", "docker/.env",
                      ".github/workflows/local.env"):
             result = subprocess.run(["git", "check-ignore", "--quiet", path], cwd=ROOT)

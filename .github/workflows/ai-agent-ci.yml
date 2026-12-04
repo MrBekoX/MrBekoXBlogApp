@@ -135,10 +135,13 @@ jobs:
           version: v5.6.1
 
       - name: Verify tested Compose CLI
-        run: docker compose version --short
+        run: |
+          version=$(docker compose version --short)
+          test "${version#v}" = 5.6.1
 
-      - name: Deployment configuration and private-profile gates
-        run: python -m unittest discover -s ../../../deploy/tests -v
+      - name: Public workflow and local Compose checks
+        working-directory: .
+        run: python -m unittest discover -s tests/workflows -v
 
 
   # ────────────────────────────────────────────────────────────────────

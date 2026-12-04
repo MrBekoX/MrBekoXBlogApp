@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import importlib.util
+import json
+import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location("deploy_preflight", Path(__file__).parents[1] / "preflight.py")
 module = importlib.util.module_from_spec(spec)
@@ -130,7 +133,10 @@ class PreflightTests(unittest.TestCase):
         self.assertTrue(any("AGENT_LLM_MODEL" in error for error in module.validate_config(config)))
 
     def test_invalid_model_transport_settings_fail_without_echoing_values(self):
-        for field in ("AGENT_LLM_API_MODE", "AGENT_LLM_REASONING_EFFORT"):
+        for field in (
+            "AGENT_LLM_API_MODE", "AGENT_LLM_REASONING_EFFORT", "AGENT_LLM_OUTPUT_TOKEN_PARAMETER",
+            "AGENT_LLM_SUPPORTS_TEMPERATURE", "AGENT_LLM_STREAM_USAGE",
+        ):
             with self.subTest(field=field):
                 config = release_config()
                 env = config["services"]["ai-agent"]["environment"]
@@ -139,6 +145,14 @@ class PreflightTests(unittest.TestCase):
                 errors = " ".join(module.validate_config(config))
                 self.assertIn(field, errors)
                 self.assertNotIn("private-invalid-setting", errors)
+
+    def test_valid_worker_transport_options_pass_preflight(self):
+        config = release_config()
+        env = config["services"]["ai-agent"]["environment"]
+        env.update(AGENT_LLM_API_MODE="responses", AGENT_LLM_REASONING_EFFORT="none",
+                   AGENT_LLM_OUTPUT_TOKEN_PARAMETER="max_tokens", AGENT_LLM_SUPPORTS_TEMPERATURE=" false ",
+                   AGENT_LLM_STREAM_USAGE="yes")
+        self.assertEqual([], module.validate_config(config))
 
     def test_release_and_migration_drift_fail(self):
         for service in ("api", "frontend", "ai-agent", "agent-migrate", "rabbitmq-definitions"):
@@ -163,6 +177,28 @@ class PreflightTests(unittest.TestCase):
         credentials = config["services"]["rabbitmq-definitions"]["environment"]
         credentials["RABBITMQ_AGENT_PASSWORD"] = credentials["RABBITMQ_BACKEND_PASSWORD"]
         self.assertTrue(module.validate_config(config))
+
+    def test_backend_can_check_exact_wire_v2_queues_without_consuming_them(self):
+        spec = importlib.util.spec_from_file_location("rabbitmq_definitions", Path(__file__).parents[1] / "rabbitmq-definitions.py")
+        definitions_module = importlib.util.module_from_spec(spec)
+        assert spec.loader
+        spec.loader.exec_module(definitions_module)
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "definitions.json"
+            with patch.object(definitions_module, "password_hash", return_value="fixture-hash"), \
+                 patch.object(definitions_module, "Path", return_value=output):
+                definitions_module.main()
+            definitions = json.loads(output.read_text(encoding="utf-8"))
+
+        backend = next(rule for rule in definitions["permissions"] if rule["user"] == "backend_svc")
+        self.assertEqual("", backend["configure"])
+        for queue in ("agent.execute.v2.q", "agent.control.v2.q"):
+            self.assertRegex(queue, backend["write"])
+            self.assertNotRegex(queue, backend["read"])
+        for unrelated in ("amq.default", "agent.execute.q", "agent.execute.v2.q.dlq", "agent.content.q"):
+            self.assertNotRegex(unrelated, backend["write"])
+        self.assertRegex("blog.agent.commands", backend["write"])
+        self.assertRegex("backend.agent.events.q", backend["read"])
 
     def test_profile_bundle_mounts_are_required_readonly_existing_and_identical(self):
         for mutation in (

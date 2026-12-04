@@ -292,7 +292,7 @@ def test_terminal_usage_keeps_actual_cost_even_when_source_control_fails(monkeyp
                 return ModelResponse(text=text, usage=ModelUsage(prompt_tokens=1000, completion_tokens=2000),
                                      finished_at=datetime.now(timezone.utc))
             async def complete(self, request, **kwargs):
-                verdict = {"segments": [{"id": "A1", "supported": True,
+                verdict = {"segments": [{"id": "A1", "supported": True, "answers_question": True,
                     "evidence": [{"source": "S1", "quote": text}]}]}
                 return ModelResponse(text=json.dumps(verdict), usage=ModelUsage(prompt_tokens=20, completion_tokens=10),
                                      finished_at=datetime.now(timezone.utc))

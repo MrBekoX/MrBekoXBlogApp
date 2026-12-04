@@ -215,6 +215,13 @@ def validate_config(config: dict) -> list[str]:
     api_mode = str(agent.get("AGENT_LLM_API_MODE") or "").strip()
     if api_mode and api_mode not in {"responses", "chat_completions"}:
         errors.append("AGENT_LLM_API_MODE must be responses or chat_completions")
+    output_token_parameter = str(agent.get("AGENT_LLM_OUTPUT_TOKEN_PARAMETER") or "").strip()
+    if output_token_parameter and output_token_parameter not in {"max_tokens", "max_completion_tokens"}:
+        errors.append("AGENT_LLM_OUTPUT_TOKEN_PARAMETER must be max_tokens or max_completion_tokens")
+    for key in ("AGENT_LLM_SUPPORTS_TEMPERATURE", "AGENT_LLM_STREAM_USAGE"):
+        flag = str(agent.get(key) or "").strip().lower()
+        if flag and flag not in {"1", "true", "yes", "on", "0", "false", "no", "off"}:
+            errors.append(f"{key} must use a supported boolean value")
     reasoning_effort = str(agent.get("AGENT_LLM_REASONING_EFFORT") or "").strip()
     if reasoning_effort and reasoning_effort not in {"none", "minimal", "low", "medium", "high", "xhigh", "max"}:
         errors.append("AGENT_LLM_REASONING_EFFORT must use a supported effort value")

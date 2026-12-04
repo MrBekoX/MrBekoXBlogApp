@@ -235,9 +235,14 @@ export const apiClient = axios.create({
   timeout: 15000, // 15 second timeout
 });
 
+function throwIfRequestAborted(config?: InternalAxiosRequestConfig): void {
+  if (config?.signal?.aborted) throw new axios.CanceledError(undefined, config);
+}
+
 // Request interceptor to add CSRF token for state-changing requests
 apiClient.interceptors.request.use(
   async (config) => {
+    throwIfRequestAborted(config);
     // Only add CSRF token for non-GET requests that modify state
     const method = config.method?.toUpperCase();
     if (method && ['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) {
@@ -248,6 +253,7 @@ apiClient.interceptors.request.use(
         // Ignore CSRF token fetch errors - server will return 400 if CSRF is required
       }
     }
+    throwIfRequestAborted(config);
     return config;
   },
   (error) => Promise.reject(error)
@@ -265,6 +271,7 @@ apiClient.interceptors.response.use(
   (response) => response,
   async (error: AxiosError) => {
     const originalRequest = error.config as InternalAxiosRequestConfig & { _retry?: boolean; _csrfRetry?: boolean };
+    throwIfRequestAborted(originalRequest);
 
     // Handle CSRF token errors (400 or 500 with antiforgery message)
     if (
@@ -281,12 +288,16 @@ apiClient.interceptors.response.use(
         originalRequest._csrfRetry = true;
         invalidateCsrfToken();
 
+        let token: string | undefined;
         try {
-          const token = await fetchCsrfToken();
-          originalRequest.headers['X-CSRF-TOKEN'] = token;
-          return apiClient(originalRequest);
+          token = await fetchCsrfToken();
         } catch {
           // Retry failed, proceed with normal error handling
+        }
+        throwIfRequestAborted(originalRequest);
+        if (token) {
+          originalRequest.headers['X-CSRF-TOKEN'] = token;
+          return apiClient(originalRequest);
         }
       }
     }
@@ -303,19 +314,7 @@ apiClient.interceptors.response.use(
     ) {
       originalRequest._retry = true;
 
-      // If already refreshing, wait for the existing refresh to complete
-      if (isRefreshing && refreshPromise) {
-        try {
-          const success = await refreshPromise;
-          if (success) {
-            // Auth identity changed after refresh — old CSRF token is invalid
-            invalidateCsrfToken();
-            return apiClient(originalRequest);
-          }
-        } catch {
-          // Refresh failed, will redirect below
-        }
-      } else {
+      if (!isRefreshing || !refreshPromise) {
         // Start new refresh attempt
         isRefreshing = true;
         refreshPromise = (async () => {
@@ -332,17 +331,14 @@ apiClient.interceptors.response.use(
             refreshPromise = null;
           }
         })();
+      }
 
-        try {
-          const success = await refreshPromise;
-          if (success) {
-            // Auth identity changed after refresh — old CSRF token is invalid
-            invalidateCsrfToken();
-            return apiClient(originalRequest);
-          }
-        } catch {
-          // Refresh failed
-        }
+      const success = await refreshPromise;
+      // The caller may have become obsolete during the shared refresh.
+      throwIfRequestAborted(originalRequest);
+      if (success) {
+        invalidateCsrfToken();
+        return apiClient(originalRequest);
       }
 
       // Refresh failed - clear auth state and redirect to login (with cooldown protection)

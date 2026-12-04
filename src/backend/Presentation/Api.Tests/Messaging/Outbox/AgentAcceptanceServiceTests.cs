@@ -10,6 +10,7 @@ using BlogApp.Core.Domain.Enums;
 using BlogApp.Infrastructure.Messaging;
 using BlogApp.Infrastructure.Persistence;
 using BlogApp.Infrastructure.Persistence.Repositories;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Xunit;
@@ -222,6 +223,45 @@ public class AgentAcceptanceServiceTests : IAsyncLifetime
         Assert.Equal(1, context.OutboxMessages.Count());
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Accept_AfterArticleWithdrawal_ReplaysReceiptButRejectsNewWork(bool softDelete)
+    {
+        var user = await _fixture.SeedUserAsync();
+        var article = await _fixture.SeedPostAsync(user.Id, "Withdrawal test", PostStatus.Published);
+        var request = ValidRequest("accepted-before-withdrawal", article.Id);
+        var first = await CreateHandler(user.Id).Handle(request, CancellationToken.None);
+        Assert.True(first.IsSuccess);
+
+        await using var context = _fixture.CreateContext();
+        var trackedArticle = await context.Posts.SingleAsync(post => post.Id == article.Id);
+        if (softDelete)
+        {
+            trackedArticle.IsDeleted = true;
+        }
+        else
+        {
+            trackedArticle.Archive();
+        }
+        await context.SaveChangesAsync();
+
+        var handler = CreateHandler(user.Id);
+        var replay = await handler.Handle(request, CancellationToken.None);
+        var differentPayload = await handler.Handle(request with { Question = "Another question" }, CancellationToken.None);
+        var newWork = await handler.Handle(ValidRequest("after-withdrawal", article.Id), CancellationToken.None);
+
+        Assert.True(replay.IsSuccess);
+        Assert.True(replay.Value!.Replay);
+        Assert.Equal(first.Value!.RunId, replay.Value.RunId);
+        Assert.Equal(first.Value.ConversationId, replay.Value.ConversationId);
+        Assert.Equal(first.Value.TurnSequence, replay.Value.TurnSequence);
+        Assert.Equal(Error.ErrorCategory.Conflict, differentPayload.ErrorDetail!.Category);
+        Assert.Equal(softDelete ? Error.ErrorCategory.NotFound : Error.ErrorCategory.Forbidden, newWork.ErrorDetail!.Category);
+        Assert.Equal(1, await context.AgentRuns.CountAsync());
+        Assert.Equal(1, await context.OutboxMessages.CountAsync());
+    }
+
     [Fact]
     public async Task Accept_SameKeyDifferentPayload_Conflicts()
     {
@@ -239,6 +279,29 @@ public class AgentAcceptanceServiceTests : IAsyncLifetime
         await using var context = _fixture.CreateContext();
         Assert.Equal(1, context.AgentRuns.Count());
         Assert.Equal(1, context.OutboxMessages.Count());
+    }
+
+    [Fact]
+    public async Task Accept_SameKeyDifferentExplicitConversation_Conflicts()
+    {
+        var user = await _fixture.SeedUserAsync();
+        var handler = CreateHandler(user.Id);
+        var request = ValidRequest("same-key-with-conversation") with { ConversationId = Guid.NewGuid() };
+        var first = await handler.Handle(request, CancellationToken.None);
+        Assert.True(first.IsSuccess);
+
+        var replay = await handler.Handle(request, CancellationToken.None);
+        var conflict = await handler.Handle(request with { ConversationId = Guid.NewGuid() }, CancellationToken.None);
+
+        Assert.True(replay.IsSuccess);
+        Assert.True(replay.Value!.Replay);
+        Assert.Equal(first.Value!.RunId, replay.Value.RunId);
+        Assert.Equal(request.ConversationId, replay.Value.ConversationId);
+        Assert.True(conflict.IsFailure);
+        Assert.Equal(Error.ErrorCategory.Conflict, conflict.ErrorDetail!.Category);
+        await using var context = _fixture.CreateContext();
+        Assert.Equal(1, await context.AgentRuns.CountAsync());
+        Assert.Equal(1, await context.OutboxMessages.CountAsync());
     }
 
     // ------------------------------------------------------------- konuşma/tur

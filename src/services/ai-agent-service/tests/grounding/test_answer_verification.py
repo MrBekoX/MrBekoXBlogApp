@@ -110,6 +110,30 @@ def test_qa_verifier_requires_an_explicit_boolean_answerability(flag):
             require_question_answer=True)
 
 
+@pytest.mark.parametrize("answer_bearing", [False, True], ids=["irrelevant-extra", "invalidated-answer"])
+def test_strict_completeness_ignores_only_rejected_non_answer_segments(answer_bearing):
+    direct = "The queue blocks producers when it holds 100 items."
+    refill = "The queue opens another slot after 10 items have been consumed."
+    extra = (
+        "The queue opens another slot after 9000 items have been consumed."
+        if answer_bearing else "A sidebar explains general editor shortcuts."
+    )
+    raw = {"answers_all_parts": True, "segments": [
+        {"id": "A1", "supported": True, "answers_question": True, "evidence": [{"source": "S1", "quote": direct}]},
+        {"id": "A2", "supported": answer_bearing, "answers_question": answer_bearing,
+         "evidence": [{"source": "S2", "quote": refill}] if answer_bearing else []},
+    ]}
+
+    result = _parse_verdict(json.dumps(raw), split_answer(f"{direct} {extra}"),
+        [GroundingEvidence("S1", direct), GroundingEvidence("S2", refill)],
+        require_question_answer=True, require_complete_answer=True)
+
+    assert result.answer == direct
+    assert result.labels == ["S1"]
+    assert result.rejected == ["A2"]
+    assert result.answers_all_parts is (not answer_bearing)
+
+
 def test_profile_answer_cannot_hide_an_unrelated_sentence_behind_a_valid_claim():
     text = "Avery writes software and maintains public repositories."
     chunk = ProfileChunk(source_id="test-source", section_id="intro", chunk_index=0, text=text,

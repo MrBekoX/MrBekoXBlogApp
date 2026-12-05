@@ -30,10 +30,8 @@ codebase_docs/
 tests/
 !/tests/
 /tests/*
-!/tests/workflows/
-/tests/workflows/*
-!/tests/workflows/test_workflow_security.py
-!/tests/workflows/test_local_compose.py
+!/tests/test_docker_build.py
+!/tests/test_local_compose.py
 
 # Local debug/ops scripts (contain SSH key paths, EC2 IPs, etc.)
 scripts/
@@ -41,8 +39,6 @@ scripts/
 # Chroma vector database
 chroma_data/
 **/chroma.sqlite3
-
-# GitHub workflows are public source and use normal Git tracking.
 
 # PowerShell scripts (utility/ops scripts)
 run-search-migration.ps1

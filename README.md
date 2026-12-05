@@ -386,10 +386,8 @@ environment files, real profile bundles or provider credentials.
 
 ## Release Images and Production
 
-The public repository provides manual Docker builds and Trivy scans through its
-[code image validation workflow](.github/workflows/image-build.yml). Production
-image publishing, deployment configuration, preflight checks, and operator
-runbooks are managed in the private
+Production image publishing, deployment configuration, preflight checks, and
+operator runbooks are managed in the private
 [MrBekoXBlogApp-deploy](https://github.com/MrBekoX/MrBekoXBlogApp-deploy) repository.
 
 ## Observability
@@ -403,12 +401,17 @@ runbooks are managed in the private
 
 ## Verification
 
-The [AI Agent CI workflow](.github/workflows/ai-agent-ci.yml) is the command source
-for .NET/Python unit and real-infrastructure suites, frontend tests/lint/typecheck/build
-and browser fixture acceptance. Run .NET and Python broker suites serially, using
-dedicated test databases/vhosts and explicit test environment overrides.
+The private deployment repository runs automated application checks. Run the
+commands below for local verification and see the
+[AI Agent service guide](src/services/ai-agent-service/README.md) for the Python
+unit suite. Run .NET and Python broker suites serially with dedicated test
+databases, virtual hosts, and explicit test environment overrides.
 
 ```bash
+# From the repository root, with .NET 10, Python 3.13, and Docker Compose 5.6.1 or newer
+dotnet build BlogApp.sln
+python -m unittest discover -s tests -v
+
 # From src/frontend/blogapp-web
 npm ci
 npm test

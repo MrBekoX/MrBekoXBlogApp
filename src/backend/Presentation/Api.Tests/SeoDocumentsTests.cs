@@ -19,24 +19,24 @@ public class SeoDocumentsTests
     }
 
     [Fact]
-    public void Sitemap_lists_the_about_page_once()
+    public void Sitemap_lists_home_and_the_post_index_without_the_about_page()
     {
         var xml = SeoDocuments.BuildSitemapXml("https://mrbekox.dev/", []);
 
-        var aboutLocs = System.Xml.Linq.XDocument.Parse(xml)
+        var locations = System.Xml.Linq.XDocument.Parse(xml)
             .Descendants()
-            .Where(e => e.Name.LocalName == "loc" && e.Value == "https://mrbekox.dev/about")
-            .ToList();
-        Assert.Single(aboutLocs);
+            .Where(e => e.Name.LocalName == "loc")
+            .Select(e => e.Value);
+        Assert.Equal(["https://mrbekox.dev", "https://mrbekox.dev/posts"], locations);
     }
 
     [Fact]
-    public void Llms_links_the_about_page()
+    public void Llms_links_home_and_omits_the_about_page()
     {
         var text = SeoDocuments.BuildLlmsTxt("https://mrbekox.dev", []);
 
-        var aboutLine = text.Split('\n').Single(line => line.Contains("https://mrbekox.dev/about", StringComparison.Ordinal));
-        Assert.StartsWith("- [Hakkımda](https://mrbekox.dev/about)", aboutLine);
+        Assert.Contains("- [Blog](https://mrbekox.dev)", text);
+        Assert.DoesNotContain("https://mrbekox.dev/about", text);
     }
 
     [Fact]
@@ -64,14 +64,5 @@ public class SeoDocumentsTests
         Assert.DoesNotContain("**", postLine);
         Assert.DoesNotContain("# Başlık", postLine);
         Assert.DoesNotContain("\n", postLine);
-    }
-
-    [Fact]
-    public void Llms_uses_the_configured_public_author_name()
-    {
-        var text = SeoDocuments.BuildLlmsTxt("https://example.com", [], "Configured Author");
-
-        Assert.Contains("Configured Author hakkında onaylı profil", text);
-        Assert.DoesNotContain("Sample Author", text);
     }
 }

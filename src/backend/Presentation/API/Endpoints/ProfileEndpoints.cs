@@ -11,7 +11,7 @@ namespace BlogApp.Presentation.Api.Endpoints;
 /// Public yazar profili (Who am I, K2/K6):
 ///   GET /api/v1/profile          — aktif + public + hash doğrulanmış canonical profil (/about kaynağı)
 ///   GET /api/v1/profile/snapshot — yalnız aktif sürüm metadatası (drift denetimi)
-/// Kural: yanıtlar <c>Cache-Control: no-store</c> taşır ve output cache politikası YOKTUR — her istek
+/// Kural: yanıtlar <c>Cache-Control: no-store</c> ve <c>X-Robots-Tag: noindex</c> taşır. Her istek
 /// aktif sürüm/public politikasını yeniden uygular; geri çekilmiş/eski profil gövdesi cache'ten
 /// sunulmaz (A37). Profil kullanılamıyorsa 503 + code <c>profile_unavailable</c>.
 /// </summary>
@@ -32,6 +32,7 @@ public static class ProfileEndpoints
             CancellationToken cancellationToken) =>
         {
             httpContext.Response.Headers.CacheControl = NoStore;
+            httpContext.Response.Headers["X-Robots-Tag"] = "noindex";
             var response = await mediator.Send(new GetAuthorProfileQueryRequest(), cancellationToken);
             return response.ToHttpResult();
         })
@@ -46,6 +47,7 @@ public static class ProfileEndpoints
             CancellationToken cancellationToken) =>
         {
             httpContext.Response.Headers.CacheControl = NoStore;
+            httpContext.Response.Headers["X-Robots-Tag"] = "noindex";
             var response = await mediator.Send(new GetAuthorProfileSnapshotQueryRequest(), cancellationToken);
             return response.ToHttpResult();
         })

@@ -1,4 +1,5 @@
 import Link from 'next/link';
+import { PersonSchema } from '@/components/seo/person-schema';
 import { fetchPosts, fetchTags } from '@/lib/server-api';
 import { format } from 'date-fns';
 import { Calendar, Eye, FileText, Tag } from 'lucide-react';
@@ -16,6 +17,7 @@ export default async function HomePage() {
 
   return (
     <div className="max-w-3xl font-mono">
+      <PersonSchema />
       {/* ── Greeting ─────────────────────────────────────────── */}
       <div className="mb-12">
         <h1

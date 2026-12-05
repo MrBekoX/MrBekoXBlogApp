@@ -109,7 +109,6 @@ Sitemap: {baseUrl}/sitemap.xml
             IApplicationDbContext context,
             IOptions<SiteSettings> siteSettings,
             IOptions<ServerLimitsSettings> serverLimits,
-            IAuthorProfileSource profileSource,
             CancellationToken cancellationToken) =>
         {
             var maxPosts = serverLimits.Value.LlmsTxtMaxPosts;
@@ -127,11 +126,9 @@ Sitemap: {baseUrl}/sitemap.xml
                 })
                 .ToListAsync(cancellationToken);
 
-            var profile = profileSource.GetCurrent();
             var llmsTxt = SeoDocuments.BuildLlmsTxt(
                 siteSettings.Value.BaseUrl,
-                posts.Select(p => new SeoPostLink(p.Title, p.Slug, p.Excerpt, p.Content, p.PublishedAt)),
-                profile.IsAvailable ? profile.Document!.OwnerName : null);
+                posts.Select(p => new SeoPostLink(p.Title, p.Slug, p.Excerpt, p.Content, p.PublishedAt)));
 
             return Results.Content(llmsTxt, "text/plain", Encoding.UTF8);
         })

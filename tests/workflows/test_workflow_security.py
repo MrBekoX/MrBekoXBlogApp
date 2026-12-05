@@ -1,8 +1,7 @@
-"""Guard publication privileges and private-context boundaries without running CI."""
+"""Guard public build permissions and private-context boundaries without running CI."""
 
 from __future__ import annotations
 
-import ast
 from pathlib import Path
 import re
 import subprocess
@@ -20,122 +19,97 @@ def workflow(name: str) -> dict:
     return yaml.load((WORKFLOWS / name).read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
 
 
-def condition_value(expression: str, *, requested: bool, ref: str) -> bool:
-    expression = expression.replace("inputs.push_images", "requested").replace("github.ref", "ref")
-    expression = expression.replace("&&", " and ").replace("||", " or ")
-    tree = ast.parse(expression, mode="eval")
-    allowed = (ast.Expression, ast.BoolOp, ast.And, ast.Or, ast.Compare, ast.Eq,
-               ast.Name, ast.Load, ast.Constant)
-    if any(not isinstance(node, allowed) for node in ast.walk(tree)):
-        raise AssertionError("Publication conditions must use the reviewed boolean gate")
-    return bool(eval(compile(tree, "publication-condition", "eval"), {"__builtins__": {}},
-                     {"requested": requested, "ref": ref}))
-
-
 class WorkflowSecurityTests(unittest.TestCase):
     def test_actions_are_immutable_and_checkout_does_not_persist_credentials(self):
         for path in sorted([*WORKFLOWS.glob("*.yml"), *WORKFLOWS.glob("*.yaml")]):
             document = workflow(path.name)
             self.assertEqual(document["permissions"], {"contents": "read"}, path.name)
             self.assertNotIn("pull_request_target", document["on"], path.name)
-            for job_name, job in document["jobs"].items():
+            for job in document["jobs"].values():
                 self.assertNotIn("uses", job, "Reusable workflows require explicit security review")
-                is_publisher = path.name == "image-build.yml" and job_name == "publish"
                 permissions = job.get("permissions", document["permissions"])
-                if not is_publisher:
-                    self.assertNotIn("write", permissions.values())
-                    runs = "\n".join(step.get("run", "") for step in job.get("steps", []))
-                    self.assertNotRegex(runs, r"\bdocker\s+push\b|(?m:^\s*(?:ssh|scp)\s)|(?:\./|bash\s+)deploy\.sh")
+                self.assertNotIn("write", permissions.values())
+                runs = "\n".join(step.get("run", "") for step in job.get("steps", []))
+                self.assertNotRegex(runs, r"\bdocker\s+(?:image\s+)?(?:login|push)\b|"
+                                          r"\bdocker\s+(?:buildx\s+)?build\b[^\n]*--push\b|"
+                                          r"(?m:^\s*(?:ssh|scp)\s)|(?:\./|bash\s+)deploy\.sh")
                 for step in job.get("steps", []):
                     if "uses" not in step:
                         continue
                     self.assertRegex(step["uses"], r"^[\w.-]+/[\w.-]+@[0-9a-f]{40}$")
+                    self.assertFalse(step["uses"].startswith(("docker/login-action@", "aws-actions/")))
                     if step["uses"].startswith("actions/checkout@"):
                         self.assertEqual(step.get("with", {}).get("persist-credentials"), "false")
 
-    def test_only_manual_main_publication_can_receive_package_write(self):
-        release = workflow("image-build.yml")
-        self.assertEqual(set(release["on"]), {"workflow_dispatch"})
-        inputs = release["on"]["workflow_dispatch"]["inputs"]
-        self.assertEqual(inputs["push_images"]["default"], "false")
+    def test_image_workflow_is_manual_and_build_only(self):
+        validation = workflow("image-build.yml")
+        self.assertEqual(set(validation["on"]), {"workflow_dispatch"})
+        inputs = validation["on"]["workflow_dispatch"]["inputs"]
+        self.assertNotIn("push_images", inputs)
         self.assertFalse(any(re.search(r"profile|biography|bundle|password|secret|token|credential", name)
                              for name in inputs))
-        publish = release["jobs"]["publish"]
-        self.assertEqual(publish["permissions"], {"contents": "read", "packages": "write"})
-        self.assertEqual(publish["needs"], "build")
-        for requested in (False, True):
-            for ref in ("refs/heads/main", "refs/heads/feature", "refs/pull/1/merge"):
-                self.assertEqual(condition_value(publish["if"], requested=requested, ref=ref),
-                                 requested and ref == "refs/heads/main")
-        for name, job in release["jobs"].items():
-            if name != "publish":
-                self.assertEqual(job.get("permissions", release["permissions"]), {"contents": "read"})
-        for job in workflow("ai-agent-ci.yml")["jobs"].values():
-            self.assertNotIn("write", job.get("permissions", {}).values())
+        self.assertEqual(set(validation["jobs"]), {"build"})
+        build = validation["jobs"]["build"]
+        self.assertEqual(build.get("permissions", validation["permissions"]), {"contents": "read"})
+        self.assertNotIn("outputs", build)
+        self.assertFalse(any(step.get("uses", "").startswith(("actions/upload-artifact@",
+                                                            "actions/download-artifact@"))
+                             for step in build["steps"]))
+        source = (WORKFLOWS / "image-build.yml").read_text(encoding="utf-8")
+        self.assertNotRegex(source, r"ghcr\.io|secrets\.|github\.token|GITHUB_OUTPUT|"
+                                    r"docker\s+image\s+load\b|release-manifest\.json|checksums\.sha256")
 
-    def test_exact_new_image_archives_are_scanned_before_transfer(self):
+    def test_public_image_inputs_are_validated_before_build(self):
+        steps = workflow("image-build.yml")["jobs"]["build"]["steps"]
+        validation_index, validator = next((index, step) for index, step in enumerate(steps)
+                                           if step.get("name") == "Validate public release inputs")
+        build_index = next(index for index, step in enumerate(steps) if "docker build " in step.get("run", ""))
+        self.assertLess(validation_index, build_index)
+        self.assertNotIn("if", validator)
+        self.assertNotEqual(validator.get("continue-on-error"), "true")
+        approved = {"RELEASE_TAG": "fixture-v1", "PUBLIC_SITE_URL": "https://blog.example.org",
+                    "PUBLIC_AUTHOR_NAME": "Fixture Byline"}
+        cases = (({}, True), ({"RELEASE_TAG": "latest"}, False),
+                 ({"PUBLIC_SITE_URL": "https://blog.example.org/posts"}, False),
+                 ({"PUBLIC_AUTHOR_NAME": "Sample Author"}, False),
+                 ({"PUBLIC_TWITTER_HANDLE": "@invalid-name"}, False))
+        for overrides, accepted in cases:
+            with self.subTest(overrides=overrides):
+                result = subprocess.run(["bash", "-e", "-c", validator["run"]],
+                                        env=approved | overrides, capture_output=True, text=True)
+                self.assertEqual(result.returncode == 0, accepted, result.stderr)
+
+    def test_new_local_images_are_required_to_pass_immutable_scans(self):
         build = workflow("image-build.yml")["jobs"]["build"]
         steps = build["steps"]
-        uploads = [(index, step) for index, step in enumerate(steps)
-                   if step.get("uses", "").startswith("actions/upload-artifact@")]
-        self.assertEqual(len(uploads), 1)
-        upload_index, upload = uploads[0]
-        self.assertEqual(upload["if"], "inputs.push_images")
-        paths = {line.strip() for line in upload["with"]["path"].splitlines() if line.strip()}
-        expected = {"${{ runner.temp }}/release-images/" + name
-                    for name in ("api.tar", "agent.tar", "web.tar", "checksums.sha256")}
-        self.assertEqual(paths, expected)
+        self.assertRegex(build["env"]["LOCAL_IMAGE_NAME"], r"^[a-z][a-z0-9-]+$")
+        build_index, builder = next((index, step) for index, step in enumerate(steps)
+                                    if "docker build " in step.get("run", ""))
+        export_index, exporter = next((index, step) for index, step in enumerate(steps)
+                                      if "docker image save " in step.get("run", ""))
+        self.assertLess(build_index, export_index)
+        self.assertIn('image="$LOCAL_IMAGE_NAME:$component-$RELEASE_TAG"', exporter["run"])
+        self.assertIn('docker image save --output "$RUNNER_TEMP/release-images/$component.tar" "$image"',
+                      exporter["run"])
+        for component in ("api", "agent", "web"):
+            self.assertIn(f'-t "$LOCAL_IMAGE_NAME:{component}-$RELEASE_TAG"', builder["run"])
         scans = [(index, step) for index, step in enumerate(steps)
                  if step.get("uses", "").startswith("aquasecurity/trivy-action@")]
+        self.assertEqual(len(scans), 3)
         self.assertEqual({step["with"]["input"] for _, step in scans},
-                         expected - {"${{ runner.temp }}/release-images/checksums.sha256"})
+                         {"${{ runner.temp }}/release-images/" + component + ".tar"
+                          for component in ("api", "agent", "web")})
         for index, step in scans:
-            self.assertLess(index, upload_index)
+            self.assertLess(export_index, index)
             self.assertNotIn("if", step)
             self.assertNotEqual(step.get("continue-on-error"), "true")
+            self.assertNotIn("image-ref", step["with"])
             self.assertEqual(step["with"]["scan-type"], "image")
             self.assertEqual(step["with"]["exit-code"], "1")
             self.assertEqual(step["with"]["ignore-unfixed"], "false")
+            self.assertEqual(set(step["with"]["severity"].split(",")), {"HIGH", "CRITICAL"})
+            self.assertRegex(step["with"]["version"], r"^v\d+\.\d+\.\d+$")
             self.assertTrue({"vuln", "secret"}.issubset(step["with"]["scanners"].split(",")))
-        runs = "\n".join(step.get("run", "") for step in steps)
-        self.assertIn("docker image save", runs)
-        self.assertNotRegex(runs, r"docker\s+(login|push)\b")
-
-    def test_publisher_verifies_build_outputs_without_executing_repository_source(self):
-        publish = workflow("image-build.yml")["jobs"]["publish"]
-        download = [step for step in publish["steps"]
-                    if step.get("uses", "").startswith("actions/download-artifact@")]
-        self.assertEqual(len(download), 1)
-        self.assertEqual(download[0]["with"]["artifact-ids"], "${{ needs.build.outputs.artifact_id }}")
-        self.assertNotIn("run-id", download[0]["with"])
-        self.assertNotIn("repository", download[0]["with"])
-        self.assertFalse(any(step.get("uses", "").startswith("actions/checkout@")
-                             for step in publish["steps"]))
-        runs = "\n".join(step.get("run", "") for step in publish["steps"])
-        self.assertNotRegex(runs, r"docker\s+(?:image\s+)?build\b|\bnpm\b|\bpip\b")
-        self.assertLess(runs.index("sha256sum --check --strict"), runs.index("docker login"))
-        self.assertLess(runs.index('[[ "$actual_id" == "$expected_id" ]]'), runs.index("docker login"))
-        verify = next(step for step in publish["steps"] if "EXPECTED_API_ID" in step.get("env", {}))
-        for component in ("API", "AGENT", "WEB"):
-            self.assertEqual(verify["env"][f"EXPECTED_{component}_ID"],
-                             "${{ needs.build.outputs." + component.lower() + "_image_id }}")
-
-    def test_release_manifest_is_published_after_digest_image_verification(self):
-        steps = workflow("image-build.yml")["jobs"]["publish"]["steps"]
-        publisher_index, publisher = next((index, step) for index, step in enumerate(steps)
-                                          if step.get("id") == "publish_release")
-        artifact_index, artifact = next((index, step) for index, step in enumerate(steps)
-                                        if step.get("uses", "").startswith("actions/upload-artifact@"))
-        script = publisher["run"]
-        self.assertLess(script.index("docker push"), script.index("docker pull --platform linux/amd64"))
-        self.assertLess(script.index('[[ "$actual_id" == "$expected_id" ]]'), script.index("release-manifest.json"))
-        self.assertIn('os.environ["GITHUB_SHA"]', script)
-        for component in ("api", "agent", "web"):
-            self.assertEqual(publisher["env"][f"EXPECTED_{component.upper()}_ID"],
-                             "${{ needs.build.outputs." + component + "_image_id }}")
-        self.assertLess(publisher_index, artifact_index)
-        self.assertNotIn("if", artifact)
-        self.assertEqual(artifact["with"]["path"], "${{ runner.temp }}/release-manifest.json")
 
     def test_public_workflows_do_not_require_the_private_deployment_tree(self):
         for path in sorted([*WORKFLOWS.glob("*.yml"), *WORKFLOWS.glob("*.yaml")]):

@@ -386,11 +386,11 @@ environment files, real profile bundles or provider credentials.
 
 ## Release Images and Production
 
-The public [release image workflow](.github/workflows/image-build.yml) builds and
-scans code images. Published releases include `release-manifest.json` with their
-image digests. Production configuration, preflight and operator runbooks live in
-the private [MrBekoXBlogApp-deploy](https://github.com/MrBekoX/MrBekoXBlogApp-deploy)
-repository.
+The public repository provides manual Docker builds and Trivy scans through its
+[code image validation workflow](.github/workflows/image-build.yml). Production
+image publishing, deployment configuration, preflight checks, and operator
+runbooks are managed in the private
+[MrBekoXBlogApp-deploy](https://github.com/MrBekoX/MrBekoXBlogApp-deploy) repository.
 
 ## Observability
 

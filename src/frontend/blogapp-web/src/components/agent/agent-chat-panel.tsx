@@ -187,9 +187,21 @@ function AgentChatSession({
     return () => cancelAnimationFrame(frame);
   }, [steps.length, turns.length, lastResult, liveAnswerLength]);
 
+  useEffect(() => {
+    const log = scrollRef.current;
+    if (!inSidebar || !log) return;
+
+    // The sidebar stays mounted while hidden, so updates can arrive before the log has a scroll box.
+    const observer = new ResizeObserver(() => {
+      if (log.clientHeight > 0 && atBottomRef.current) log.scrollTop = log.scrollHeight;
+    });
+    observer.observe(log);
+    return () => observer.disconnect();
+  }, [inSidebar]);
+
   const handleScroll = useCallback(() => {
     const el = scrollRef.current;
-    if (!el) return;
+    if (!el || el.clientHeight === 0) return;
     const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
     atBottomRef.current = nearBottom;
     if (nearBottom) setShowNewContent(false);

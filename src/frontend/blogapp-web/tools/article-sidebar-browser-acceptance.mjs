@@ -51,6 +51,7 @@ try {
   const query = (selector) => 'document.querySelector(' + JSON.stringify(selector) + ')';
   const agent = query('[data-testid="agent-panel"]');
   const textArea = query('[data-testid="agent-panel"] textarea');
+  const log = query('[data-testid="agent-panel"] [role="log"]');
   const outline = query('[data-testid="ide-outline"]');
   const visible = (expression) => 'Boolean((' + expression + ')?.checkVisibility({ visibilityProperty: true }))';
   const selected = (expression) => '(' + expression + ')?.getAttribute("aria-selected") === "true"';
@@ -98,9 +99,20 @@ try {
   await waitFor('(' + textArea + ')?.value === "Unsent draft remains"', 'Desktop draft typed');
   await click(infoTab, 'Desktop Inspector selected again');
   await waitFor(selected(infoTab) + ' && ' + visible(outline), 'Outline still accessible');
+  await cdp.evaluate(`(() => {
+    const content = document.createElement('div');
+    content.style.height = '2000px';
+    content.dataset.testid = 'hidden-agent-update';
+    (${log}).append(content);
+  })()`);
   await click(agentTab, 'Switch back to Desktop Agent');
   await waitFor('(' + textArea + ')?.value === "Unsent draft remains"', 'Desktop draft kept across tab switch');
-  console.log('Desktop sidebar tabs, outline and chat draft verified.');
+  await waitFor(`(() => {
+    const { scrollHeight, scrollTop, clientHeight } = ${log};
+    return clientHeight > 0 && scrollTop > 0 && scrollHeight - scrollTop - clientHeight < 2;
+  })()`, 'Agent follows new content received while hidden');
+  await cdp.evaluate(`${query('[data-testid="hidden-agent-update"]')}.remove()`);
+  console.log('Desktop sidebar tabs, outline, chat draft and hidden update scroll verified.');
 
   await click(query('a[href="/posts/docker-tips"]'), 'Open the second fixture article from the explorer');
   await waitFor('document.querySelector("h1")?.textContent?.includes("Docker İpuçları")',

@@ -148,7 +148,16 @@ try {
 
   const aboutArticle = query('main article');
   const profileAgent = query('main article [data-testid="profile-agent-panel"]');
-  const advisorSummary = query('main article details > summary');
+  const advisorSummary = `${profileAgent}?.closest('details')?.querySelector('summary')`;
+  const profileProject = query('main article #fixture-status-dashboard');
+  const projectNotes = `${profileProject}?.closest('details')`;
+  const projectNotesSummary = `${projectNotes}?.querySelector('summary')`;
+  const portfolioLinks = 'main article section[aria-labelledby="about-projects-title"] a[href]';
+  const socialLinks = 'main article header nav[aria-label="Sosyal hesaplar"] a[href]';
+  const expectedRepositoryUrls = [
+    'Causoryn', 'agentic-sdlc', 'root-agent-skill-framework', 'dsh-remote-control',
+    'MrBekoXBlogApp', 'LearnX.Microservices', 'BusinessCardMobile', 'adhan-time',
+  ].map((repository) => `https://github.com/MrBekoX/${repository}`).sort();
   const robotsMeta = query('meta[name="robots"]');
   const verifyAboutPage = async () => {
     await waitFor(`${query('main article h1')}?.textContent.trim() === 'Hakkımda'
@@ -157,6 +166,18 @@ try {
     assert.equal(await cdp.evaluate(`${query('main article #kisa-profil')}.textContent.trim()`),
       'Bilgisayar mühendisliği mezunu. Deneme uygulamaları geliştiriyor.');
     assert.equal(await cdp.evaluate(`${query('main article #about-projects-title')}.textContent.trim()`), 'Projeler');
+    const repositoryUrls = await cdp.evaluate(`Array.from(document.querySelectorAll(${JSON.stringify(portfolioLinks)}), link => link.href).sort()`);
+    assert.deepEqual(repositoryUrls, expectedRepositoryUrls, 'The portfolio links to the eight approved repositories');
+    const socialUrls = await cdp.evaluate(`Object.fromEntries(Array.from(document.querySelectorAll(${JSON.stringify(socialLinks)}),
+      link => [link.getAttribute('aria-label') ?? link.textContent.trim(), link.href]))`);
+    assert.equal(socialUrls.GitHub, 'https://github.com/MrBekoX');
+    assert.equal(socialUrls.LinkedIn, 'https://www.linkedin.com/in/berkay-kaplan-133b35245/');
+    assert.equal(socialUrls.X, 'https://x.com/mrbeko_');
+    assert.equal(await cdp.evaluate(`Array.from(document.querySelectorAll(${JSON.stringify(`${portfolioLinks}, ${socialLinks}`)}))
+      .every(link => link.target === '_blank' && link.relList.contains('noopener') && link.relList.contains('noreferrer'))`), true,
+    'External portfolio links do not share the opener or referrer');
+    assert.equal(await cdp.evaluate(`${projectNotesSummary}.textContent.trim()`), 'Profildeki proje notları');
+    assert.equal(await cdp.evaluate(`${projectNotes}.open`), false, 'Canonical project notes start collapsed');
     assert.equal(await cdp.evaluate(`${query('main article #fixture-status-dashboard h3')}.textContent.trim()`),
       'Durum panosu örneği');
     assert.equal(await cdp.evaluate(`${aboutArticle}.textContent.includes('Tarayıcı testi için örnek bir durum panosu.')`), true);
@@ -178,9 +199,15 @@ try {
   await verifyAboutPage();
   await navigate('/about');
   await verifyAboutPage();
+  await navigate('/about#fixture-status-dashboard');
+  await waitFor(`${projectNotes}.open && ${visible(profileProject)}`, 'The canonical section anchor reveals its project notes');
+  await click(projectNotesSummary, 'Collapse the project notes');
+  await waitFor(`!${projectNotes}.open`, 'The project notes close when toggled');
+  await click(projectNotesSummary, 'Expand the canonical project notes');
+  await waitFor(visible(profileProject), 'The canonical project remains visible when notes are expanded');
   await click(advisorSummary, 'Expand the optional profile agent');
   await waitFor(visible(profileAgent), 'The optional profile agent is available when expanded');
-  console.log('About content allowlist, collapsed profile agent, metadata and raw response verified.');
+  console.log('About portfolio, social links, profile disclosures, metadata and raw response verified.');
 } finally {
   cdp?.close();
   await browser.stop();

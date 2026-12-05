@@ -36,8 +36,9 @@ Scope and Given/When/Then acceptance are in [spec.md](spec.md).
    handoff. Verify existing owner, publication, replay, approval and recovery protections.
 8. **Phase 7:** operations specialist owns trace propagation and operations checks after runtime file handoff.
    New dependencies/lock changes have one writer, the integration specialist, until handed back.
-9. **Phase 8:** integration specialist owns `.github/workflows/ai-agent-ci.yml`, separate dev hash lock,
-   dependency installation parity and the measured frontend lint debt. Keep action SHAs and least privilege.
+9. **Phase 8:** integration specialist owns the private deploy repository's AI Agent CI workflow,
+   separate dev hash lock, dependency installation parity and the measured frontend lint debt.
+   Keep action SHAs and least privilege.
 10. **Phase 9:** root updates README from final composition, runs required gates and reviews the exact diff.
     Commit task files only. Push the feature branch; use the GitHub connector for a PR when gates allow.
     Environment-only live gaps permit a draft PR; a failing executed test does not.

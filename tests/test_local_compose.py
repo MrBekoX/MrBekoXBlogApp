@@ -8,7 +8,7 @@ import subprocess
 import unittest
 
 
-DOCKER = Path(__file__).resolve().parents[2] / "docker"
+DOCKER = Path(__file__).resolve().parents[1] / "docker"
 CLI_ENV = ("PATH", "HOME", "USERPROFILE", "SYSTEMROOT", "WINDIR", "COMSPEC", "PROGRAMFILES", "PROGRAMDATA",
            "TEMP", "TMP", "XDG_CONFIG_HOME")
 

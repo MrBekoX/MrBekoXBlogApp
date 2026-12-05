@@ -38,6 +38,7 @@ import { Button } from '@/components/ui/button';
 import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
 import { Badge } from '@/components/ui/badge';
+import { cn } from '@/lib/utils';
 import { agentApi } from '@/lib/agent-api';
 import { agentTexts, agentTopicTexts, type AgentLang } from '@/lib/agent-i18n';
 import {
@@ -79,6 +80,7 @@ export interface AgentChatPanelProps {
   prepareStorage?: (storage: StorageLike) => void;
   /** Çalışma etkinliği değişince üst bileşene bildirilir (konu kilidi). */
   onRunActiveChange?: (active: boolean) => void;
+  layout?: 'sidebar';
 }
 
 export function AgentChatPanel(props: AgentChatPanelProps) {
@@ -96,12 +98,14 @@ function AgentChatSession({
   article,
   prepareStorage,
   onRunActiveChange,
+  layout,
 }: AgentChatPanelProps) {
   const t = agentTexts[lang];
   const topicTexts = agentTopicTexts(lang, topic);
   const streamLiveAnswer = topicStreamsLiveAnswer(topic);
   const showArticleContext = Boolean(article) && topicAllowsArticleContext(topic);
   const showResearch = topicAllowsResearch(topic);
+  const inSidebar = layout === 'sidebar';
 
   const questionId = useId();
   const hintId = useId();
@@ -217,20 +221,29 @@ function AgentChatSession({
   };
 
   return (
-    <div className="space-y-4" data-testid="agent-chat" data-topic={topic}>
+    <div
+      className={inSidebar
+        ? 'ide-scrollbar flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto'
+        : 'space-y-4'}
+      data-testid="agent-chat"
+      data-topic={topic}
+    >
       {/* Erişilebilir durum bildirimi (aria-live) */}
       <div aria-live="polite" role="status" className="sr-only">
         {announcement}
       </div>
 
       {/* Sohbet alanı */}
-      <div className="relative">
+      <div className={cn('relative', inSidebar && 'flex min-h-24 flex-1 flex-col overflow-hidden')}>
         <div
           ref={scrollRef}
           onScroll={handleScroll}
           role="log"
           aria-label={t.chatLabel}
-          className="ide-scrollbar max-h-[560px] min-h-[140px] space-y-4 overflow-y-auto pr-1"
+          className={cn(
+            'ide-scrollbar space-y-4 overflow-y-auto pr-1',
+            inSidebar ? 'min-h-0 flex-1' : 'max-h-[560px] min-h-[140px]',
+          )}
         >
           {turns.length === 0 && !submitting && (
             <div className="flex flex-col gap-2 py-2">
@@ -408,7 +421,7 @@ function AgentChatSession({
       </div>
 
       {/* Durum şeridi: kanal + mod + iptal notu */}
-      <div className="flex flex-wrap items-center gap-2 text-xs text-gray-400">
+      <div className="flex shrink-0 flex-wrap items-center gap-2 text-xs text-gray-400">
         {activeTurn && isActivePhase(activeTurn.phase) && (
           <Badge variant="outline" className="gap-1">
             {!activeWaitingInput && <Loader2 className="h-3 w-3 animate-spin" />}
@@ -428,9 +441,9 @@ function AgentChatSession({
 
       {/* Besteci: soru girişi (çalışırken İPTAL kontrolü ayrı) */}
       {activeIsProvisional ? (
-        <p className="text-xs text-amber-400">{t.statusReconciling}</p>
+        <p className="shrink-0 text-xs text-amber-400">{t.statusReconciling}</p>
       ) : isRunActive ? (
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex shrink-0 flex-wrap items-center gap-2">
           <Button
             type="button"
             variant="outline"
@@ -447,7 +460,7 @@ function AgentChatSession({
         </div>
       ) : (
         <form
-          className="space-y-2"
+          className="shrink-0 space-y-2"
           onSubmit={(event) => {
             event.preventDefault();
             handleSubmitQuestion(question, false);

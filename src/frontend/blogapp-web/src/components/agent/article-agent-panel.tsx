@@ -35,11 +35,13 @@ interface ArticleAgentPanelProps {
   /** Panelin bağlandığı makale (AÇIK bağlam tercihi için). */
   articleId: string;
   articleSlug: string;
+  layout?: 'sidebar';
 }
 
-export function ArticleAgentPanel({ articleId, articleSlug }: ArticleAgentPanelProps) {
+export function ArticleAgentPanel({ articleId, articleSlug, layout }: ArticleAgentPanelProps) {
   const lang = useAgentLang();
   const t = agentTexts[lang];
+  const inSidebar = layout === 'sidebar';
   const topicSelectId = useId();
   const topicHintId = useId();
 
@@ -67,14 +69,20 @@ export function ArticleAgentPanel({ articleId, articleSlug }: ArticleAgentPanelP
   };
 
   return (
-    <Card className="border-ide-border bg-black/20" data-testid="agent-panel" data-topic={topic}>
-      <CardHeader>
+    <Card
+      className={inSidebar
+        ? 'min-h-0 flex-1 gap-3 rounded-none border-0 bg-transparent py-3 shadow-none'
+        : 'border-ide-border bg-black/20'}
+      data-testid="agent-panel"
+      data-topic={topic}
+    >
+      <CardHeader className={inSidebar ? 'shrink-0 gap-1 px-3' : undefined}>
         <CardTitle className="text-lg text-white">{topicTexts.title}</CardTitle>
         <CardDescription>{topicTexts.description}</CardDescription>
       </CardHeader>
-      <CardContent className="space-y-4">
+      <CardContent className={inSidebar ? 'flex min-h-0 flex-1 flex-col gap-3 px-3' : 'space-y-4'}>
         {/* Konu seçimi: kaynak kapsamı (çalışma derinliğinden ayrı kavram) */}
-        <div className="space-y-1">
+        <div className="shrink-0 space-y-1">
           <Label htmlFor={topicSelectId} className="text-xs text-gray-400">
             {t.topicLabel}
           </Label>
@@ -106,6 +114,7 @@ export function ArticleAgentPanel({ articleId, articleSlug }: ArticleAgentPanelP
           article={article}
           prepareStorage={prepareStorage}
           onRunActiveChange={setRunActive}
+          layout={layout}
         />
       </CardContent>
     </Card>

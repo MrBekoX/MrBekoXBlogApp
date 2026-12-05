@@ -9,7 +9,6 @@ import { AuthSyncProvider } from '@/components/auth/auth-sync-provider';
 import { ErrorBoundary } from '@/components/error-boundary';
 import { OrganizationSchema } from '@/components/seo/organization-schema';
 import { WebsiteSchema } from '@/components/seo/website-schema';
-import { PersonSchema } from '@/components/seo/person-schema';
 import {
   SITE_URL,
   SITE_TITLE,
@@ -107,7 +106,6 @@ export default async function RootLayout({
         <link rel="describedby" href={`${SITE_URL}/llms.txt`} type="text/plain" />
         <OrganizationSchema />
         <WebsiteSchema />
-        <PersonSchema />
       </head>
       <body className="antialiased min-h-screen">
         <NonceProvider nonce={nonce}>

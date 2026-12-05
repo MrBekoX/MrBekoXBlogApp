@@ -87,6 +87,7 @@ public sealed class ProfileEndpointTests
 
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         Assert.Contains("no-store", response.Headers.CacheControl!.ToString());
+        Assert.Equal("noindex", Assert.Single(response.Headers.GetValues("X-Robots-Tag")));
         using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync(token));
         var data = document.RootElement.GetProperty("data");
         Assert.True(document.RootElement.GetProperty("success").GetBoolean());
@@ -144,6 +145,7 @@ public sealed class ProfileEndpointTests
 
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         Assert.Contains("no-store", response.Headers.CacheControl!.ToString());
+        Assert.Equal("noindex", Assert.Single(response.Headers.GetValues("X-Robots-Tag")));
         using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync(token));
         var data = document.RootElement.GetProperty("data");
         Assert.Equal("sample-author", data.GetProperty("profileId").GetString());

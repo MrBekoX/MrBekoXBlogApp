@@ -1,5 +1,5 @@
 /**
- * Real Next.js article layout acceptance with the local IDE fixture.
+ * Real Next.js article and About page acceptance with the local IDE fixture.
  *
  * In one terminal:
  *   IDE_MOCK_API_PORT=5117 node tools/ide-mock-api.mjs
@@ -139,11 +139,48 @@ try {
     'Only one chat instance is mounted');
   console.log('Mobile drawer and article-scoped draft verified.');
 
+  const excludedProfileData = /about-fixture-excluded-|a9b8c7d6e5f4|Profil sürümü r94177/i;
+  const aboutSourceResponse = await fetch(`${appOrigin}/about`, { redirect: 'error' });
+  assert.equal(aboutSourceResponse.status, 200, 'The direct About response succeeds');
+  const aboutSource = await aboutSourceResponse.text();
+  assert.equal(excludedProfileData.test(aboutSource), false, 'Excluded fixture fields are absent from the raw response');
+  assert.equal(/"@type"\s*:\s*"Person"/.test(aboutSource), false, 'Person JSON-LD is absent from the raw response');
+
+  const aboutArticle = query('main article');
+  const profileAgent = query('main article [data-testid="profile-agent-panel"]');
+  const advisorSummary = query('main article details > summary');
+  const robotsMeta = query('meta[name="robots"]');
+  const verifyAboutPage = async () => {
+    await waitFor(`${query('main article h1')}?.textContent.trim() === 'Hakkımda'
+      && ${robotsMeta}?.content.split(',').some(value => value.trim() === 'noindex')`,
+    'The About heading and noindex metadata are present');
+    assert.equal(await cdp.evaluate(`${query('main article #kisa-profil')}.textContent.trim()`),
+      'Bilgisayar mühendisliği mezunu. Deneme uygulamaları geliştiriyor.');
+    assert.equal(await cdp.evaluate(`${query('main article #about-projects-title')}.textContent.trim()`), 'Projeler');
+    assert.equal(await cdp.evaluate(`${query('main article #fixture-status-dashboard h3')}.textContent.trim()`),
+      'Durum panosu örneği');
+    assert.equal(await cdp.evaluate(`${aboutArticle}.textContent.includes('Tarayıcı testi için örnek bir durum panosu.')`), true);
+    assert.equal(await cdp.evaluate(`${excludedProfileData}.test(document.documentElement.outerHTML)`), false,
+      'Excluded fixture fields are absent from the rendered document');
+    assert.equal(await cdp.evaluate(`${aboutArticle}.textContent.includes('Mimari Yaklaşımlar')`), false);
+    assert.equal(await cdp.evaluate(`${query('meta[name="author"], meta[name="creator"], meta[name="publisher"]')} === null`), true);
+    assert.equal(await cdp.evaluate(`Array.from(document.querySelectorAll('script[type="application/ld+json"]'))
+      .some(script => JSON.parse(script.textContent)['@type'] === 'Person')`), false, 'Person JSON-LD is omitted');
+    assert.equal(await cdp.evaluate(`new URL(${query('link[rel="canonical"]')}.href).pathname`), '/about');
+    assert.equal(await cdp.evaluate(visible(agentTab)), false, 'Article Agent tab is article-only');
+    assert.equal(await cdp.evaluate(`${advisorSummary}.textContent.trim()`), 'Profil asistanı');
+    assert.equal(await cdp.evaluate(`${profileAgent}.closest('details').open`), false, 'The profile agent starts collapsed');
+  };
+
   await dimensions(1366, 900, false);
+  await waitFor('!document.querySelector("dialog:modal")', 'Mobile dialog closes at desktop width');
+  await click(query('a[href="/about"]'), 'Navigate to About from the explorer');
+  await verifyAboutPage();
   await navigate('/about');
-  await waitFor(visible(query('[data-testid="profile-agent-panel"]')), 'About keeps profile Agent inline');
-  assert.equal(await cdp.evaluate(visible(agentTab)), false, 'Article Agent tab is article-only');
-  console.log('About profile layout verified.');
+  await verifyAboutPage();
+  await click(advisorSummary, 'Expand the optional profile agent');
+  await waitFor(visible(profileAgent), 'The optional profile agent is available when expanded');
+  console.log('About content allowlist, collapsed profile agent, metadata and raw response verified.');
 } finally {
   cdp?.close();
   await browser.stop();

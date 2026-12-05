@@ -86,25 +86,41 @@ const posts = [
 
 const profile = {
   profileId: 'author-demo',
-  revision: 3,
-  contentHash: 'abcdef1234567890',
+  revision: 94177,
+  contentHash: 'a9b8c7d6e5f40123456789abcdef0123456789abcdef0123456789abcdef01234',
   language: 'tr',
-  ownerName: 'MrBekoX',
+  ownerName: 'ABOUT-FIXTURE-EXCLUDED-OWNER',
   status: 'public',
   sections: [
     {
-      sectionId: 'about-me',
-      anchor: 'about-me',
+      sectionId: 'kisa-profil',
       kind: 'bio',
-      headingPath: ['Hakkımda'],
-      title: 'Hakkımda',
-      body: 'Backend geliştirici. .NET, Python ve AI agent sistemleri üzerine çalışıyorum.',
-      notes: [],
-      claim: null,
+      title: 'Kısa profil',
+      body: 'Bilgisayar mühendisliği mezunu. Deneme uygulamaları geliştiriyor.',
+      notes: ['ABOUT-FIXTURE-EXCLUDED-SUMMARY-NOTE'],
+    },
+    {
+      sectionId: 'fixture-status-dashboard',
+      kind: 'project',
+      title: 'Durum panosu örneği',
+      body: 'Tarayıcı testi için örnek bir durum panosu.',
+      notes: ['ABOUT-FIXTURE-EXCLUDED-PROJECT-NOTE'],
+    },
+    {
+      sectionId: 'about-fixture-excluded-identity',
+      kind: 'bio',
+      title: 'ABOUT-FIXTURE-EXCLUDED-IDENTITY',
+      body: 'ABOUT-FIXTURE-EXCLUDED-PERSONAL-DETAILS',
+    },
+    {
+      sectionId: 'about-fixture-excluded-architecture',
+      kind: 'approach',
+      title: 'Mimari Yaklaşımlar',
+      body: 'ABOUT-FIXTURE-EXCLUDED-ARCHITECTURE-DETAILS',
     },
   ],
   contactChannels: [
-    { kind: 'github', label: 'GitHub', url: 'https://github.com/mrbekox' },
+    { kind: 'website', label: 'ABOUT-FIXTURE-EXCLUDED-CONTACT', url: 'https://about-fixture-excluded-contact.example.invalid/' },
   ],
 };
 

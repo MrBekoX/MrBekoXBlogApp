@@ -46,7 +46,7 @@ export function IdeInspectorClient({ tags }: IdeInspectorClientProps) {
       window.history.replaceState(null, '', `${path}#${headingId}`);
     }
     // Mobil drawer makaleyi kapatmasın — Outline tıklanınca paneli kapat.
-    if (typeof window !== 'undefined' && window.matchMedia('(max-width: 1023px)').matches) {
+    if (typeof window !== 'undefined' && !window.matchMedia('(min-width: 64rem)').matches) {
       closeRightSidebar();
     }
   };
@@ -60,12 +60,8 @@ export function IdeInspectorClient({ tags }: IdeInspectorClientProps) {
   const showOutline = mode === 'post' && headings.length > 0;
 
   return (
-    <aside className="w-full max-w-72 lg:w-72 bg-ide-sidebar border-l border-ide-border flex flex-col shrink-0 h-full">
-      <div className="p-3 pl-12 lg:pl-3 uppercase text-[10px] font-bold tracking-widest text-gray-500 border-b border-ide-border/50 font-mono">
-        Inspector &amp; Info
-      </div>
-
-      <div className="flex-1 overflow-y-auto ide-scrollbar p-4 space-y-6">
+    <div className="flex min-h-0 flex-1 flex-col">
+      <div className="ide-scrollbar flex-1 space-y-6 overflow-y-auto p-4">
         {showOutline ? (
           <div className="space-y-3" data-testid="ide-outline">
             <div className="text-[10px] text-gray-500 font-bold uppercase flex items-center justify-between font-mono">
@@ -185,6 +181,6 @@ export function IdeInspectorClient({ tags }: IdeInspectorClientProps) {
           </div>
         )}
       </div>
-    </aside>
+    </div>
   );
 }

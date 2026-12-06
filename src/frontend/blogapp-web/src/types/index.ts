@@ -42,8 +42,10 @@ export interface BlogPost {
   publishedAt?: string;
   createdAt: string;
   updatedAt?: string;
+  isFeatured?: boolean;
   metaTitle?: string;
   metaDescription?: string;
+  metaKeywords?: string;
   author: Author;
   category?: Category;
   categories?: Category[];
@@ -59,6 +61,14 @@ export interface Author {
 
 export type PostStatus = 'Draft' | 'Published' | 'Archived';
 
+export interface MyPostStats {
+  totalPosts: number;
+  publishedPosts: number;
+  draftPosts: number;
+  archivedPosts: number;
+  totalViews: number;
+}
+
 export interface CreatePostRequest {
   title: string;
   content: string;
@@ -71,6 +81,22 @@ export interface CreatePostRequest {
 
 export interface UpdatePostRequest extends CreatePostRequest {
   id: string;
+  editorDraftVersion?: string;
+  requireDraft?: boolean;
+  isFeatured?: boolean;
+  metaTitle?: string;
+  metaDescription?: string;
+  metaKeywords?: string;
+}
+
+export type PostEditorSnapshot = Omit<CreatePostRequest, 'status' | 'featuredImageUrl'> & {
+  featuredImageUrl: string;
+};
+
+export interface PostEditorDraft {
+  snapshot: PostEditorSnapshot;
+  version: string;
+  updatedAt: string;
 }
 
 // Category types

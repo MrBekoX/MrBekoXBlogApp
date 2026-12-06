@@ -6,7 +6,7 @@ using BlogApp.Core.Application.Common.Interfaces.Services;
 using BlogApp.Core.Application.Common.Models;
 using BlogApp.Core.Application.Features.PostFeature.Constants;
 using BlogApp.Core.Application.Features.PostFeature.Rules;
-using BlogApp.Core.Domain.Exceptions;
+using BlogApp.Core.Domain.Enums;
 using MediatR;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
@@ -72,18 +72,27 @@ public class PublishPostCommandHandler(
     }
 }
 
-public class UnpublishPostCommandHandler(
+public class RemovePostFromPublicationCommandHandler(
     IUnitOfWork unitOfWork,
     ICacheService cacheService,
     IPostBusinessRules postBusinessRules,
     ICurrentUserService currentUserService,
     IAgentContentEventService contentEvents,
-    ILogger<UnpublishPostCommandHandler> logger) : IRequestHandler<UnpublishPostCommandRequest, Result<Unit>>
+    ILogger<RemovePostFromPublicationCommandHandler> logger) :
+    IRequestHandler<UnpublishPostCommandRequest, Result<Unit>>,
+    IRequestHandler<ArchivePostCommandRequest, Result<Unit>>
 {
-    public async Task<Result<Unit>> Handle(UnpublishPostCommandRequest request, CancellationToken cancellationToken)
+    public Task<Result<Unit>> Handle(UnpublishPostCommandRequest request, CancellationToken cancellationToken) =>
+        ChangeStatusAsync(request.Id, request.OperationId, PostStatus.Draft, cancellationToken);
+
+    public Task<Result<Unit>> Handle(ArchivePostCommandRequest request, CancellationToken cancellationToken) =>
+        ChangeStatusAsync(request.Id, request.OperationId, PostStatus.Archived, cancellationToken);
+
+    private async Task<Result<Unit>> ChangeStatusAsync(Guid id, string operationId, PostStatus status,
+        CancellationToken cancellationToken)
     {
         var ruleResult = await BusinessRuleEngine.RunAsync(
-            async () => await postBusinessRules.CheckPostExistsAsync(request.Id)
+            async () => await postBusinessRules.CheckPostExistsAsync(id)
         );
 
         if (!ruleResult.IsSuccess)
@@ -94,7 +103,7 @@ public class UnpublishPostCommandHandler(
         // Use AsTracking() to get a tracked entity — prevents TOCTOU race condition
         var post = await unitOfWork.PostsRead.Query()
             .AsTracking()
-            .FirstOrDefaultAsync(p => p.Id == request.Id, cancellationToken);
+            .FirstOrDefaultAsync(p => p.Id == id, cancellationToken);
         if (post is null)
         {
             return Result<Unit>.Failure(Error.NotFound(PostBusinessRuleMessages.PostNotFoundGeneric));
@@ -103,7 +112,10 @@ public class UnpublishPostCommandHandler(
         // B8: görünürlük kaybı = kaldırma TOMBSTONE'u (content_hash taşınmaz), revision +1.
         var contentBefore = contentEvents.Observe(post);
 
-        post.Unpublish();
+        if (status == PostStatus.Archived)
+            post.Archive();
+        else
+            post.Unpublish();
         post.UpdatedAt = DateTime.UtcNow;
         post.UpdatedBy = currentUserService.UserName;
 
@@ -115,7 +127,7 @@ public class UnpublishPostCommandHandler(
         }
         catch (DbUpdateConcurrencyException ex)
         {
-            logger.LogWarning(ex, "Concurrent unpublish detected for post {PostId}", request.Id);
+            logger.LogWarning(ex, "Concurrent visibility change detected for post {PostId}", id);
             return Result<Unit>.Failure(Error.Conflict(PostBusinessRuleMessages.PostModifiedConcurrently));
         }
 
@@ -123,7 +135,8 @@ public class UnpublishPostCommandHandler(
         await cacheService.RemoveAsync(PostCacheKeys.BySlug(post.Slug), cancellationToken);
         await cacheService.RotateGroupVersionAsync(PostCacheKeys.ListGroup, cancellationToken);
 
-        logger.LogInformation("[Unpublish] Post {PostId} ({Slug}) unpublished.", post.Id, post.Slug);
+        logger.LogInformation("Post {PostId} ({Slug}) changed to {Status}. operationId={OperationId}",
+            post.Id, post.Slug, status, operationId);
 
         return Result<Unit>.Success(Unit.Value);
     }

@@ -12,8 +12,12 @@ import type {
   CreateTagRequest,
   ImageUploadResult,
   LoginRequest,
+  MyPostStats,
   PaginatedResult,
   PaginationParams,
+  PostStatus,
+  PostEditorDraft,
+  PostEditorSnapshot,
   RegisterRequest,
   Tag,
   UpdatePostRequest,
@@ -417,6 +421,21 @@ export const postsApi = {
     return response.data;
   },
 
+  getEditorDraft: async (id: string): Promise<ApiResponse<PostEditorDraft | null>> => {
+    const response = await apiClient.get<ApiResponse<PostEditorDraft | null>>(
+      `/posts/${encodeURIComponent(id)}/editor-draft`,
+    );
+    return response.data;
+  },
+
+  saveEditorDraft: async (id: string, snapshot: PostEditorSnapshot, expectedVersion: string | null): Promise<ApiResponse<PostEditorDraft>> => {
+    const response = await apiClient.put<ApiResponse<PostEditorDraft>>(
+      `/posts/${encodeURIComponent(id)}/editor-draft`,
+      { snapshot, expectedVersion },
+    );
+    return response.data;
+  },
+
   create: async (data: CreatePostRequest, operationId?: string): Promise<ApiResponse<BlogPost>> => {
     return executeWithOperationRetry(async (resolvedOperationId) => {
       const response = await apiClient.post<ApiResponse<BlogPost>>(
@@ -483,8 +502,20 @@ export const postsApi = {
     }, operationId);
   },
 
-  getMyPosts: async (params?: PaginationParams): Promise<ApiResponse<PaginatedResult<BlogPost>>> => {
-    const response = await apiClient.get<ApiResponse<PaginatedResult<BlogPost>>>('/posts/my', { params });
+  getMyPosts: async (
+    params: PaginationParams & { searchTerm?: string; status?: PostStatus } = {},
+    signal?: AbortSignal,
+  ): Promise<ApiResponse<PaginatedResult<BlogPost>>> => {
+    const { pageNumber, ...filters } = params;
+    const response = await apiClient.get<ApiResponse<PaginatedResult<BlogPost>>>('/posts/my', {
+      params: { ...filters, page: pageNumber },
+      signal,
+    });
+    return response.data;
+  },
+
+  getMyStats: async (signal?: AbortSignal): Promise<ApiResponse<MyPostStats>> => {
+    const response = await apiClient.get<ApiResponse<MyPostStats>>('/posts/my/stats', { signal });
     return response.data;
   },
 

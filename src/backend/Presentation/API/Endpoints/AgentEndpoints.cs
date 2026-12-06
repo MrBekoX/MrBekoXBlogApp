@@ -415,8 +415,10 @@ public static class AgentEndpoints
         group.MapGet("/admin/observations", async (
             int? windowHours,
             IMediator mediator,
+            HttpContext httpContext,
             CancellationToken cancellationToken) =>
         {
+            httpContext.Response.Headers.CacheControl = "no-store";
             var response = await mediator.Send(new GetAgentObservationsQueryRequest
             {
                 WindowHours = windowHours ?? 24,
@@ -426,7 +428,7 @@ public static class AgentEndpoints
         })
         .RequireAuthorization(policy => policy.RequireRole("Admin"))
         .WithName("GetAgentObservations")
-        .WithDescription("Yönetim gözlemleri: backlog, outbox gecikmesi, projection sayıları, iş süreleri, geri bildirim (Admin)")
+        .WithDescription("Yönetim gözlemleri (Admin). İş kuyruğu, gecikmeler, geri bildirim ve yayımlanmış makalelerin içerik açığı sayıları.")
         .Produces<ApiResponse<AgentObservationsDto>>(200)
         .Produces<ApiResponse<AgentObservationsDto>>(401)
         .Produces<ApiResponse<AgentObservationsDto>>(403);

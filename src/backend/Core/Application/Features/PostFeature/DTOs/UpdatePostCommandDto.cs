@@ -14,5 +14,7 @@ public record UpdatePostCommandDto
     public string? MetaKeywords { get; init; }
     public bool IsFeatured { get; init; }
     public string Status { get; init; } = "Draft";
+    public Guid? EditorDraftVersion { get; init; }
+    public bool RequireDraft { get; init; }
 }
 

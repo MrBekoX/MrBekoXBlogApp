@@ -3,6 +3,7 @@ using BlogApp.Core.Application.Common.Behaviors;
 using BlogApp.Core.Application.Features.AuthFeature.Rules;
 using BlogApp.Core.Application.Features.CategoryFeature.Rules;
 using BlogApp.Core.Application.Features.PostFeature.Rules;
+using BlogApp.Core.Application.Features.PostFeature.Services;
 using BlogApp.Core.Application.Features.TagFeature.Rules;
 using FluentValidation;
 using MediatR;
@@ -42,6 +43,7 @@ public static class DependencyInjection
         services.AddScoped<ICategoryBusinessRules, CategoryBusinessRules>();
         services.AddScoped<ITagBusinessRules, TagBusinessRules>();
         services.AddScoped<IPostBusinessRules, PostBusinessRules>();
+        services.AddScoped<PostEditorDraftService>();
         services.AddScoped<IAuthBusinessRules, AuthBusinessRules>();
 
         return services;

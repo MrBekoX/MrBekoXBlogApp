@@ -4,53 +4,44 @@ import { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { useAuthStore } from '@/stores/auth-store';
 import { postsApi } from '@/lib/api';
+import { POST_STATUS_LABELS } from '@/lib/admin-posts-navigation';
 import { getImageUrl } from '@/lib/utils';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
-import { FileText, Eye, TrendingUp, PenSquare } from 'lucide-react';
-import type { BlogPost, PaginatedResult } from '@/types';
+import { Archive, Eye, FileText, PenSquare, TrendingUp } from 'lucide-react';
+import type { BlogPost, MyPostStats } from '@/types';
 
-interface DashboardStats {
-  totalPosts: number;
-  publishedPosts: number;
-  draftPosts: number;
-  totalViews: number;
-}
+const statCards = [
+  { key: 'totalPosts', label: 'Toplam Yazı', icon: FileText },
+  { key: 'publishedPosts', label: 'Yayınlanan', icon: TrendingUp },
+  { key: 'draftPosts', label: 'Taslaklar', icon: PenSquare },
+  { key: 'archivedPosts', label: 'Arşivlenen', icon: Archive },
+  { key: 'totalViews', label: 'Toplam Görüntüleme', icon: Eye },
+] as const;
 
 export default function AdminDashboardPage() {
   const { user } = useAuthStore();
-  const [stats, setStats] = useState<DashboardStats | null>(null);
-  const [recentPosts, setRecentPosts] = useState<BlogPost[]>([]);
+  const [stats, setStats] = useState<MyPostStats | null>(null);
+  const [recentPosts, setRecentPosts] = useState<BlogPost[] | null>(null);
   const [isLoading, setIsLoading] = useState(true);
 
   useEffect(() => {
-    const fetchDashboardData = async () => {
-      try {
-        const postsResponse = await postsApi.getMyPosts({ pageSize: 100 });
-        if (postsResponse.success && postsResponse.data) {
-          const posts = postsResponse.data as PaginatedResult<BlogPost>;
-          const totalViews = posts.items.reduce((sum, post) => sum + post.viewCount, 0);
-
-          setStats({
-            totalPosts: posts.totalCount,
-            publishedPosts: posts.items.filter(p => p.status === 'Published').length,
-            draftPosts: posts.items.filter(p => p.status === 'Draft').length,
-            totalViews,
-          });
-
-          setRecentPosts(posts.items.slice(0, 5));
-        }
-      } catch {
-        // Dashboard data fetch failed silently
-      } finally {
-        setIsLoading(false);
+    const controller = new AbortController();
+    void Promise.allSettled([
+      postsApi.getMyStats(controller.signal),
+      postsApi.getMyPosts({ pageSize: 5 }, controller.signal),
+    ]).then(([statsResult, postsResult]) => {
+      if (controller.signal.aborted) return;
+      if (statsResult.status === 'fulfilled' && statsResult.value.success) {
+        setStats(statsResult.value.data ?? null);
       }
-    };
-
-    fetchDashboardData();
-    // fetchDashboardData is defined inside component and doesn't change
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+      if (postsResult.status === 'fulfilled' && postsResult.value.success) {
+        setRecentPosts(postsResult.value.data?.items ?? null);
+      }
+      setIsLoading(false);
+    });
+    return () => controller.abort();
   }, []);
 
   return (
@@ -62,62 +53,23 @@ export default function AdminDashboardPage() {
         </p>
       </div>
 
-      <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-4">
-        {isLoading ? (
-          Array.from({ length: 4 }).map((_, i) => (
-            <Card key={i}>
-              <CardHeader className="flex flex-row items-center justify-between pb-2">
-                <Skeleton className="h-4 w-24" />
-                <Skeleton className="h-4 w-4" />
-              </CardHeader>
-              <CardContent>
-                <Skeleton className="h-8 w-16" />
-              </CardContent>
-            </Card>
-          ))
-        ) : (
-          <>
-            <Card>
-              <CardHeader className="flex flex-row items-center justify-between pb-2">
-                <CardTitle className="text-sm font-medium">Toplam Yazı</CardTitle>
-                <FileText className="h-4 w-4 text-muted-foreground" />
-              </CardHeader>
-              <CardContent>
-                <div className="text-2xl font-bold">{stats?.totalPosts || 0}</div>
-              </CardContent>
-            </Card>
-
-            <Card>
-              <CardHeader className="flex flex-row items-center justify-between pb-2">
-                <CardTitle className="text-sm font-medium">Yayınlanan</CardTitle>
-                <TrendingUp className="h-4 w-4 text-muted-foreground" />
-              </CardHeader>
-              <CardContent>
-                <div className="text-2xl font-bold">{stats?.publishedPosts || 0}</div>
-              </CardContent>
-            </Card>
-
-            <Card>
-              <CardHeader className="flex flex-row items-center justify-between pb-2">
-                <CardTitle className="text-sm font-medium">Taslaklar</CardTitle>
-                <PenSquare className="h-4 w-4 text-muted-foreground" />
-              </CardHeader>
-              <CardContent>
-                <div className="text-2xl font-bold">{stats?.draftPosts || 0}</div>
-              </CardContent>
-            </Card>
-
-            <Card>
-              <CardHeader className="flex flex-row items-center justify-between pb-2">
-                <CardTitle className="text-sm font-medium">Toplam Görüntüleme</CardTitle>
-                <Eye className="h-4 w-4 text-muted-foreground" />
-              </CardHeader>
-              <CardContent>
-                <div className="text-2xl font-bold">{stats?.totalViews || 0}</div>
-              </CardContent>
-            </Card>
-          </>
-        )}
+      {!isLoading && stats === null && (
+        <p className="text-sm text-muted-foreground" role="status">Yazı istatistikleri yüklenemedi.</p>
+      )}
+      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5">
+        {statCards.map(({ key, label, icon: Icon }) => (
+          <Card key={key}>
+            <CardHeader className="flex flex-row items-center justify-between gap-2 pb-2">
+              <CardTitle className="text-sm font-medium">{label}</CardTitle>
+              <Icon className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+            </CardHeader>
+            <CardContent>
+              {isLoading ? <Skeleton className="h-8 w-16" /> : (
+                <div className="text-2xl font-bold">{stats?.[key].toLocaleString('tr-TR') ?? '—'}</div>
+              )}
+            </CardContent>
+          </Card>
+        ))}
       </div>
 
       {/* B10: agent yönetim gözlemleri bağlantısı (additive) */}
@@ -160,6 +112,8 @@ export default function AdminDashboardPage() {
                 </div>
               ))}
             </div>
+          ) : recentPosts === null ? (
+            <p className="py-8 text-center text-muted-foreground" role="status">Son yazılar yüklenemedi.</p>
           ) : recentPosts.length > 0 ? (
             <div className="space-y-4">
               {recentPosts.map((post) => (
@@ -182,7 +136,7 @@ export default function AdminDashboardPage() {
                   <div className="flex-1 min-w-0">
                     <p className="truncate font-medium">{post.title}</p>
                     <p className="text-sm text-muted-foreground">
-                      {post.status === 'Published' ? 'Yayında' : 'Taslak'} · {post.viewCount} görüntüleme
+                      {POST_STATUS_LABELS[post.status]} · {post.viewCount} görüntüleme
                     </p>
                   </div>
                 </Link>

@@ -1,14 +1,17 @@
 using BlogApp.Core.Application.Common.BusinessRuleEngine;
 using BlogApp.Core.Application.Common.Errors;
+using BlogApp.Core.Application.Common.Interfaces.Data;
 using BlogApp.Core.Application.Common.Interfaces.Messaging;
 using BlogApp.Core.Application.Common.Interfaces.Persistence;
 using BlogApp.Core.Application.Common.Interfaces.Services;
 using BlogApp.Core.Application.Common.Models;
+using BlogApp.Core.Domain.Entities;
 using BlogApp.Core.Domain.Enums;
 using MediatR;
 using Microsoft.EntityFrameworkCore;
 using BlogApp.Core.Application.Features.PostFeature.Constants;
 using BlogApp.Core.Application.Features.PostFeature.Rules;
+using BlogApp.Core.Application.Features.PostFeature.Services;
 using BlogApp.Core.Domain.Exceptions;
 using BlogApp.Core.Domain.ValueObjects;
 namespace BlogApp.Core.Application.Features.PostFeature.Commands.UpdatePostCommand;
@@ -20,7 +23,8 @@ public class UpdatePostCommandHandler(
     ITagService tagService,
     ICacheService cacheService,
     IHtmlSanitizerService htmlSanitizer,
-    IAgentContentEventService contentEvents) : IRequestHandler<UpdatePostCommandRequest, Result<Unit>>
+    IAgentContentEventService contentEvents,
+    IApplicationDbContext database) : IRequestHandler<UpdatePostCommandRequest, Result<Unit>>
 {
     public async Task<Result<Unit>> Handle(UpdatePostCommandRequest request, CancellationToken cancellationToken)
     {
@@ -58,6 +62,22 @@ public class UpdatePostCommandHandler(
             && post.AuthorId != currentUserId)
         {
             return Result<Unit>.Failure(Error.Forbidden("You can only edit your own posts"));
+        }
+
+        if (dto.RequireDraft && post.Status != PostStatus.Draft)
+        {
+            return Result<Unit>.Failure(Error.Conflict("Yayın durumu değişti. Düzenleyiciyi yeniden açın."));
+        }
+
+        PostEditorDraft? editorDraft = null;
+        if (dto.EditorDraftVersion is Guid expectedVersion)
+        {
+            editorDraft = await database.PostEditorDrafts.AsTracking()
+                .SingleOrDefaultAsync(draft => draft.PostId == dto.Id && draft.UserId == currentUserId, cancellationToken);
+            if (editorDraft?.Version != expectedVersion)
+            {
+                return Result<Unit>.Failure(PostEditorDraftService.StaleDraft());
+            }
         }
 
         // Cache invalidation için orijinal slug'ı sakla
@@ -166,6 +186,8 @@ public class UpdatePostCommandHandler(
             // B8: gerekiyorsa revision artışı + içerik olayı AYNI SaveChanges transaction'ında.
             await contentEvents.RecordChangeAsync(post, contentBefore, cancellationToken);
             await unitOfWork.PostsWrite.UpdateAsync(post, cancellationToken);
+            if (editorDraft is not null)
+                database.PostEditorDrafts.Remove(editorDraft);
             await unitOfWork.SaveChangesAsync(cancellationToken);
         }
         catch (DbUpdateConcurrencyException)

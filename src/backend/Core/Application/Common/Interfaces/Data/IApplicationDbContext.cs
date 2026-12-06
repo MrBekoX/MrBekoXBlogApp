@@ -9,6 +9,7 @@ namespace BlogApp.Core.Application.Common.Interfaces.Data;
 public interface IApplicationDbContext
 {
     DbSet<BlogPost> Posts { get; }
+    DbSet<PostEditorDraft> PostEditorDrafts { get; }
     DbSet<Category> Categories { get; }
     DbSet<Tag> Tags { get; }
     DbSet<User> Users { get; }

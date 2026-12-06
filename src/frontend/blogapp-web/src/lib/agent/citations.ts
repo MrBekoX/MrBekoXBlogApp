@@ -4,8 +4,8 @@
  * - profile: YALNIZ url `^/about#<section>$` biçimindeyse ve `"/about#" + sectionId`
  *   ile birebir eşitse dahili /about bölüm bağlantısı. Makale slug'ına bağlanmaz;
  *   dış/eksik/uyumsuz URL bağlantısız metin olur.
- * - article: mevcut kural (sourceId "article:{id}#bolum" → /posts/{slug}#bolum);
- *   bölüm parçası URL-kodlanır. Slug yoksa (makalesiz panel) bağlantı üretilmez.
+ * - article: atıf kimliği açık makaleyle eşleşiyorsa /posts/{slug}#bolum;
+ *   bölüm parçası URL-kodlanır. Kimlik eşleşmiyorsa veya slug yoksa kaynak metindir.
  * - web: yalnız mutlak http(s) URL dış bağlantı; aksi halde bağlantısız metin.
  * - bilinmeyen tür: bağlantısız metin.
  */
@@ -50,7 +50,7 @@ export function articleCitationSection(sourceId: string | null | undefined): str
 
 export function resolveCitationLink(
   citation: AgentRunCitation,
-  context: { articleSlug?: string | null } = {},
+  context: { articleId?: string | null; articleSlug?: string | null } = {},
 ): CitationLink {
   const title = cleanTitle(citation.title);
 
@@ -65,7 +65,9 @@ export function resolveCitationLink(
   if (citation.kind === 'article') {
     const section = articleCitationSection(citation.sourceId);
     const slug = typeof context.articleSlug === 'string' ? context.articleSlug : '';
-    if (!slug) {
+    const articleId = typeof context.articleId === 'string' ? context.articleId.trim().toLowerCase() : '';
+    const citedArticleId = typeof citation.articleId === 'string' ? citation.articleId.trim().toLowerCase() : '';
+    if (!slug || !articleId || citedArticleId !== articleId) {
       return { type: 'text', kind: 'article', title, detail: section ? `#${section}` : null };
     }
     const href = section ? `/posts/${slug}#${encodeURIComponent(section)}` : `/posts/${slug}`;

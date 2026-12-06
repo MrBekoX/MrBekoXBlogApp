@@ -17,6 +17,7 @@ from agent_core.ports import BudgetKind, WebSearchResult
 from agent_core.research.models import ClaimEvidenceRecord, ClaimRecord, ResearchFlowConfig, SourceLedgerEntry, SupportKind
 from agent_core.research.nodes import ResearchDeps, _question_sources, make_coverage, make_gather_worker, make_plan
 from agent_core.state.artifacts import InMemoryArtifactStore
+from agent_core.web import ssrf
 from agent_core.web.fetch import HttpFetcher
 from agent_core.web.models import FetchedContent
 from agent_core.web.settings import WebToolSettings
@@ -211,7 +212,7 @@ def test_gather_reads_bounded_fallback_results_through_the_existing_budgeted_rea
             # An overlong provider result still cannot expand the node's scan.
             return [WebSearchResult(url=url, title="Public guide", retrieved_at=NOW) for url in urls]
 
-    async def fetch(self, url, *, cancel, deadline):
+    async def fetch(self, url, *, cancel, deadline, url_policy=None):
         fetched.append(url)
         if url == urls[1]:
             raise PortError(AgentErrorCode.PROVIDER_ERROR, "Synthetic page exceeds the reader size limit")
@@ -250,7 +251,7 @@ def test_official_locator_can_supply_an_omitted_topic_and_filter_the_final_sourc
         async def search(self, query, *, max_results, cancel):
             return [WebSearchResult(url=url, title="Search result", retrieved_at=NOW) for url in (api_docs, settings)]
 
-    async def fetch(self, url, *, cancel, deadline):
+    async def fetch(self, url, *, cancel, deadline, url_policy=None):
         fetched.append(url)
         text = (b"Place the project-scoped MCP configuration in .mcp.json and share it with your team."
                 if url == mcp else b"This mirror describes a general configuration file.")
@@ -273,3 +274,50 @@ def test_official_locator_can_supply_an_omitted_topic_and_filter_the_final_sourc
         assert usage.committed[BudgetKind.SOURCE_PAGE_READ] == 2
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("location", "admitted_final_url"),
+    [
+        ("https://docs.example.org/reference", None),
+        ("/docs/en/settings-reference", "https://code.claude.com/docs/en/settings-reference"),
+    ],
+    ids=["outside-authority", "within-authority"],
+)
+def test_official_research_checks_redirect_scope_before_resolving(monkeypatch, location, admitted_final_url):
+    question = "What settings does Claude Code support? Use official Claude Code documentation."
+    candidate = "https://code.claude.com/docs/en/settings"
+    deps = make_deps(searches=1)
+    deps.context = deps.context.model_copy(update={"question": question})
+    resolved_hosts: list[str] = []
+    requested_urls: list[str] = []
+
+    class Search:
+        async def search(self, query, *, max_results, cancel):
+            return [WebSearchResult(url=candidate, title="Settings guide", retrieved_at=NOW)]
+
+    async def resolve(host):
+        resolved_hosts.append(host)
+        return ["93.184.216.34"]
+
+    async def request(self, target, ip, *, cancel, extra_headers):
+        requested_urls.append(target.url)
+        if target.url == candidate:
+            return 302, {"location": location}, b""
+        return 200, {"content-type": "text/plain"}, b"Fixture settings reference describes configuration options."
+
+    monkeypatch.setattr(ssrf, "_system_resolver", resolve)
+    monkeypatch.setattr(HttpFetcher, "_request_once", request)
+    deps.tools = build_web_tools(deps.guard, WebToolSettings(), search_provider=Search())
+
+    gathered = asyncio.run(make_gather_worker(deps)({"query": question, "round": 1, "purpose": "sub_question",
+        "ref_id": "sq:1", "sub_question": question}))
+
+    if admitted_final_url is None:
+        assert resolved_hosts == ["code.claude.com"]
+        assert requested_urls == [candidate]
+        assert not gathered["sources"]
+    else:
+        assert resolved_hosts == ["code.claude.com", "code.claude.com"]
+        assert requested_urls == [candidate, admitted_final_url]
+        assert [source.final_url for source in gathered["sources"]] == [admitted_final_url]

@@ -17,6 +17,30 @@ from agent_core.web.search import HttpWebSearchProvider
 from agent_core.ports import BudgetKind
 
 
+def test_prepared_route_without_web_authorization_never_starts_research(monkeypatch):
+    context = ExecutionContext(
+        run_id="research-run", conversation_id="research-conversation",
+        question="Explain the queue parameters in this article", language="en", article_id="article-1",
+        budget_profile=BudgetProfile(name="test", max_model_calls=2, max_total_tokens=20000,
+                                     max_duration_seconds=30, max_web_search_calls=1, max_tool_calls=2),
+    )
+    now = datetime.now(timezone.utc)
+    old_route = RouteDecision(run_id=context.run_id, selected_mode=AgentMode.DEEP_RESEARCH,
+                              reason="Old prepared route", requires_web_search=False, decided_at=now)
+    prepared = PreparedRun(context=context, route=old_route, prepared_at=now)
+
+    async def unexpected_research(*args, **kwargs):
+        pytest.fail("Dispatch requires web authorization even with tools and budget configured")
+
+    monkeypatch.setattr("agent_core.entrypoints.run_deep_research", unexpected_research)
+    tools = research_tools_from_env({"AGENT_WEB_SEARCH_URL": "https://search.example/api"})
+    outcome = asyncio.run(execute_plan(prepared, model=object(), web_tools=tools))
+
+    assert outcome.status is RunStatus.FAILED
+    assert outcome.error_code is AgentErrorCode.VALIDATION_ERROR
+    assert outcome.usage.model_calls == 0 and outcome.usage.web_search_calls == 0
+
+
 @pytest.mark.parametrize("disabled_budget", [False, True])
 def test_missing_research_capability_never_calls_a_model_or_claims_a_completed_report(disabled_budget):
     context = ExecutionContext(run_id="research-run", conversation_id="research-conversation",

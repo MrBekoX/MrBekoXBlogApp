@@ -66,12 +66,14 @@ class HttpFetcher:
         cancel: CancellationToken | None = None,
         deadline: Deadline | None = None,
         extra_headers: dict[str, str] | None = None,
+        url_policy: Callable[[str], bool] | None = None,
     ) -> FetchedContent:
         """URL'yi sınırlar içinde GET eder; yönlendirmeleri izler.
 
         ``extra_headers`` yalnız operatör yapılandırmasından gelir (ör. arama
         sağlayıcı anahtarı) ve asla günlüğe yazılmaz; kontrol karakteri
         taşıyan başlık reddedilir.
+        ``url_policy`` normalleştirilmiş her hedefi DNS çözümünden önce denetler.
 
         Raises:
             PortError: yukarıdaki eşleme; ``cancelled``/``timeout`` dahil.
@@ -91,7 +93,13 @@ class HttpFetcher:
         started = self._clock()
         try:
             async with asyncio.timeout(self._settings.total_timeout_s):
-                return await self._fetch(url, cancel=cancel, deadline=deadline, extra_headers=extra_headers)
+                return await self._fetch(
+                    url,
+                    cancel=cancel,
+                    deadline=deadline,
+                    extra_headers=extra_headers,
+                    url_policy=url_policy,
+                )
         except TimeoutError:
             elapsed = self._clock() - started
             raise PortError(
@@ -107,7 +115,8 @@ class HttpFetcher:
         *,
         cancel: CancellationToken | None,
         deadline: Deadline | None,
-        extra_headers: dict[str, str] | None = None,
+        extra_headers: dict[str, str] | None,
+        url_policy: Callable[[str], bool] | None,
     ) -> FetchedContent:
         requested = url
         current = url
@@ -118,6 +127,12 @@ class HttpFetcher:
             if deadline is not None:
                 deadline.raise_if_exceeded()
             target = self._guard.parse(current)
+            if url_policy is not None and not url_policy(target.url):
+                raise PortError(
+                    AgentErrorCode.VALIDATION_ERROR,
+                    "URL is outside the requested source scope",
+                    port="HttpFetcher",
+                )
             status, headers, body = await self._single_request(
                 target, cancel=cancel, extra_headers=extra_headers
             )

@@ -7,12 +7,13 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent_core.grounding import split_answer
+from agent_core.grounding import GroundingEvidence, split_answer
 from agent_core.models import ArticleSnapshot, BudgetProfile, ExecutionContext, RunStatus, compute_content_hash
 from agent_core.ports import ModelResponse, ModelUsage, WebSearchResult
-from agent_core.research.models import SourceLedgerEntry
-from agent_core.research.nodes import _documented_answer
+from agent_core.research.models import ClaimEvidenceRecord, ClaimRecord, SourceLedgerEntry, SupportKind
+from agent_core.research.nodes import _documented_answer, _focused_summary_request, build_research_user_prompt
 from agent_core.research.planning import build_sub_questions, extract_claims, is_article_comparison_question, is_article_review_question
+from agent_core.research.requirements import ResearchRequirement
 from agent_core.research.runner import run_deep_research
 from agent_core.state.artifacts import InMemoryArtifactStore
 from agent_core.web.fetch import HttpFetcher
@@ -50,12 +51,60 @@ ONION_QUESTION = (
     "yönünü açıkla. EF Core kullanan bir repository’nin arayüzü ve uygulaması hangi katmanlarda yer alır ve çalışma "
     "zamanında nasıl bağlanır? Microsoft’un mimari rehberiyle karşılaştır."
 )
+PROMPT_TEST_BUDGET = BudgetProfile(name="test", max_model_calls=1, max_total_tokens=1024, max_duration_seconds=10)
 
 
 def snapshot(body: str) -> ArticleSnapshot:
     return ArticleSnapshot(article_id="claude-code-mods", article_revision=1, slug="claude-code-mods",
         title="Claude Code Mods: customization", language="tr", content=body, content_hash=compute_content_hash(body),
         fetched_at=datetime(2026, 12, 4, 12, tzinfo=timezone.utc))
+
+
+def test_focused_research_keeps_question_evidence_and_required_points_in_json_fields():
+    marker = 'Örnek "kayıt"\n---\n{değer}'
+    context = ExecutionContext(run_id="research-structure", conversation_id="research",
+        question=f"Bu bölüm neyi açıklar? {marker}", language="tr", budget_profile=PROMPT_TEST_BUDGET)
+    article = GroundingEvidence(label="article-1", text=f"Makale örneği {marker}", role="article_claim")
+    web = GroundingEvidence(label="web-1", text=f"Belge örneği {marker}",
+        urls=("https://example.org/docs?sample=1#reference",))
+    requirement = ResearchRequirement(text=f"Örneğin kapsamı {marker}", role="article_claim")
+
+    request = _focused_summary_request({"context": context}, (article, web), (requirement,), repair=True)
+
+    assert request.prompt.startswith("{"), "Research data must be a single JSON object"
+    assert json.loads(request.prompt) == {
+        "question": context.question,
+        "evidence": [
+            {"label": "article-1", "scope": "article", "text": article.text},
+            {"label": "web-1", "scope": "web", "text": web.text, "source": "example.org/docs"},
+        ],
+        "required_points": [{"text": requirement.text, "role": "article_claim"}],
+    }
+    assert marker not in request.system
+    assert "The previous draft did not verify" in request.system
+
+
+def test_article_review_serializes_claims_and_only_decisive_evidence():
+    marker = 'Örnek "not"\n---\n{değer}'
+    context = ExecutionContext(run_id="review-structure", conversation_id="research",
+        question="Makalede hangi görüş ele alınıyor?", language="tr", budget_profile=PROMPT_TEST_BUDGET)
+    claim = ClaimRecord(claim_id="claim-1", article_id="article-1", article_revision=1,
+        text=f"Makaledeki görüş {marker}", char_start=0, char_end=50)
+    evidence = ClaimEvidenceRecord(evidence_id="evidence-1", claim_id="claim-1", source_id="web-1",
+        url="https://example.org/docs", excerpt=f"Kaynak metni {marker}", char_start=0, char_end=50,
+        source_content_hash="a" * 64, support=SupportKind.SUPPORTS, rationale="İlgili açıklama")
+    unclear = evidence.model_copy(update={"evidence_id": "evidence-2", "source_id": "web-2",
+        "excerpt": "Sonucu belirsiz kaynak", "support": SupportKind.UNCLEAR})
+
+    prompt = build_research_user_prompt({"context": context, "claims": [claim], "evidence": [evidence, unclear]})
+
+    assert prompt.startswith("{"), "Research data must be a single JSON object"
+    assert json.loads(prompt) == {
+        "question": context.question,
+        "claims": {"claim-1": claim.text},
+        "evidence": [{"label": "web-1", "scope": "web", "claim_id": "claim-1",
+            "support": "supports", "text": evidence.excerpt}],
+    }
 
 
 def test_explicit_plan_mode_question_does_not_research_unrelated_mods_claims():
@@ -193,7 +242,7 @@ def test_unrelated_article_research_uses_only_web_evidence_that_answers_the_ques
             assert "Plan Mode" in query
             return [WebSearchResult(url=DOCS_URL, title="Claude Code documentation", retrieved_at=article.fetched_at)]
 
-    async def fetch(self, url, *, cancel, deadline):
+    async def fetch(self, url, *, cancel, deadline, url_policy=None):
         fetched.append(url)
         assert url == DOCS_URL
         return FetchedContent(requested_url=url, final_url=url, status_code=200, content_type="text/plain",
@@ -206,10 +255,13 @@ def test_unrelated_article_research_uses_only_web_evidence_that_answers_the_ques
     class Model:
         async def stream_complete(self, request, *, cancel, on_delta):
             if supports_question:
-                assert DOCS_EXCERPT in request.prompt
-                assert MODS_STATEMENT not in request.prompt
+                payload = json.loads(request.prompt)
+                excerpts = [item["text"] for item in payload["evidence"]]
+                assert any(DOCS_EXCERPT in text for text in excerpts)
+                assert all(MODS_STATEMENT not in text for text in excerpts)
+                assert not payload.get("claims")
                 if earlier_boilerplate:
-                    assert DOCS_OVERVIEW not in request.prompt
+                    assert all(DOCS_OVERVIEW not in text for text in excerpts)
                 return response(draft)
             return response("Okunan kaynak sorunun yanıtını içermiyor.")
 
@@ -278,7 +330,7 @@ def test_question_evidence_is_checked_independently_of_coexisting_article_claims
         async def search(self, query, *, max_results, cancel):
             return [WebSearchResult(url=DOCS_URL, title="Claude Code documentation", retrieved_at=article.fetched_at)]
 
-    async def fetch(self, url, *, cancel, deadline):
+    async def fetch(self, url, *, cancel, deadline, url_policy=None):
         assert url == DOCS_URL
         return FetchedContent(requested_url=url, final_url=url, status_code=200, content_type="text/plain",
             body=page_text.encode(), fetched_at=article.fetched_at)
@@ -289,8 +341,11 @@ def test_question_evidence_is_checked_independently_of_coexisting_article_claims
 
     class Model:
         async def stream_complete(self, request, *, cancel, on_delta):
-            assert page_text in request.prompt
-            assert PLAN_MODE_SIDE_CLAIM not in request.prompt
+            payload = json.loads(request.prompt)
+            excerpts = [item["text"] for item in payload["evidence"]]
+            assert any(page_text in text for text in excerpts)
+            assert all(PLAN_MODE_SIDE_CLAIM not in text for text in excerpts)
+            assert not payload.get("claims")
             return response(ANSWER if supports_primary else "Okunan kaynak araştırma sorusunu yanıtlamıyor.")
 
         async def complete(self, request, *, cancel):
@@ -350,7 +405,7 @@ def test_focused_article_comparison_checks_original_article_and_independent_web_
         async def search(self, query, *, max_results, cancel):
             return [WebSearchResult(url=web_url, title="Architecture documentation", retrieved_at=article.fetched_at)]
 
-    async def fetch(self, url, *, cancel, deadline):
+    async def fetch(self, url, *, cancel, deadline, url_policy=None):
         assert url in official_urls
         return FetchedContent(requested_url=url, final_url=url, status_code=200, content_type="text/plain",
             body=web_excerpt.encode(), fetched_at=article.fetched_at)
@@ -361,8 +416,9 @@ def test_focused_article_comparison_checks_original_article_and_independent_web_
 
     class Model:
         async def stream_complete(self, request, *, cancel, on_delta):
-            assert f"ARTICLE: {article_text}" in request.prompt
-            assert web_excerpt in request.prompt
+            evidence = json.loads(request.prompt)["evidence"]
+            assert any(item["scope"] == "article" and item["text"] == article_text for item in evidence)
+            assert any(item["scope"] == "web" and web_excerpt in item["text"] for item in evidence)
             return response(draft)
 
         async def complete(self, request, *, cancel):
@@ -416,6 +472,11 @@ def test_wrong_or_missing_mcp_project_filename_requires_a_grounded_repair(monkey
         budget_profile=BudgetProfile(name="test", max_web_search_calls=2, max_tool_calls=12,
             max_model_calls=8, max_total_tokens=16000, max_duration_seconds=30))
     repairs = []
+    required_points = [
+        {"text": "Name the exact project-scoped MCP server file `.mcp.json` and locate it in the project root.",
+         "role": "source"},
+        {"text": "Explain sharing that project file with the team via version control.", "role": "source"},
+    ]
 
     def response(text):
         return ModelResponse(text=text, usage=ModelUsage(prompt_tokens=100, completion_tokens=35),
@@ -425,18 +486,19 @@ def test_wrong_or_missing_mcp_project_filename_requires_a_grounded_repair(monkey
         async def search(self, query, *, max_results, cancel):
             return [WebSearchResult(url=url, title="MCP documentation", retrieved_at=article.fetched_at)]
 
-    async def fetch(self, requested, *, cancel, deadline):
+    async def fetch(self, requested, *, cancel, deadline, url_policy=None):
         assert requested == url
         return FetchedContent(requested_url=url, final_url=url, status_code=200, content_type="text/plain",
                               body=quote.encode(), fetched_at=article.fetched_at)
 
     class Model:
         async def stream_complete(self, request, *, cancel, on_delta):
-            assert "REQUIRED POINTS" in request.prompt
+            assert json.loads(request.prompt)["required_points"] == required_points
             return response(wrong)
 
         async def complete(self, request, *, cancel):
             if request.metadata["flow"] == "article_research":
+                assert json.loads(request.prompt)["required_points"] == required_points
                 repairs.append(request)
                 return response(right if repair_succeeds else "Dosyayı Git deposuna ekleyip ekiple paylaşın.")
             payload = json.loads(request.prompt)
@@ -484,7 +546,7 @@ def test_conditional_study_question_can_complete_only_with_a_scoped_evidence_gap
         async def search(self, query, *, max_results, cancel):
             return [WebSearchResult(url=url, title="Independent study", retrieved_at=article.fetched_at)]
 
-    async def fetch(self, requested, *, cancel, deadline):
+    async def fetch(self, requested, *, cancel, deadline, url_policy=None):
         return FetchedContent(requested_url=requested, final_url=requested, status_code=200, content_type="text/plain",
                               body=quote.encode(), fetched_at=article.fetched_at)
 

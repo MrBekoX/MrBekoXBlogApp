@@ -61,7 +61,7 @@ def profile_summary_from_document(document: ProfileDocument) -> ProfileSummary:
 
     parts: list[str] = []
     faq = document.section("faq")
-    if faq is not None:
+    if faq is not None and faq.retrievable:
         # FAQ answers describe the owner; the assistant does not impersonate them.
         # Kalın soru satırı (**...?**) özete girmez; yalnız cevap metni alınır.
         for paragraph in faq.body.split("\n\n"):
@@ -72,13 +72,13 @@ def profile_summary_from_document(document: ProfileDocument) -> ProfileSummary:
             if answer:
                 parts.append(answer)
     education = document.section("education")
-    if education is not None:
+    if education is not None and education.retrievable:
         parts.append(_strip_markdown(education.body))
     description = _bounded_join(parts, _DESCRIPTION_LIMIT) or None
 
     skills: list[str] = []
     skills_section = document.section("skills")
-    if skills_section is not None:
+    if skills_section is not None and skills_section.retrievable:
         for line in skills_section.body.splitlines():
             cleaned = _strip_markdown(line)
             if cleaned:

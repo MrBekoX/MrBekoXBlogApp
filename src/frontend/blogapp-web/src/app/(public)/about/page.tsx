@@ -15,9 +15,11 @@ const PAGE_TITLE = 'Hakkımda';
 const PAGE_DESCRIPTION = 'Yazılım geliştirme, GitHub’da yayımlanan geliştirici araçları, web ve mobil uygulama projeleri.';
 const LEGACY_ABOUT_INTRO = 'Bilgisayar mühendisliği mezunu. Web ve mobil uygulamalar geliştiriyor.';
 const ABOUT_INTRO = [
-  'Bilgisayar mühendisliği mezunuyum. .NET ile servisler, Next.js ile web ve React Native ile mobil uygulamalar geliştiriyorum.',
-  'Açık kaynak çalışmalarımda, yapay zekâ ajanlarının kodu anlamasına ve değişikliklerin etkisini doğrulamasına yardımcı olan araçlara odaklanıyorum.',
-].join('\n\n');
+  'Merhaba, ben Berkay. Ağırlıklı olarak .NET ile backend sistemleri geliştiriyorum.',
+  'Yazılım güvenliğine olan ilgim, geliştirdiğim sistemlere farklı bir gözle bakmamı sağlıyor.',
+  'Bir özelliği tasarlarken kimin hangi işlemi yapabileceğini ve bir sorun çıktığında geriye dönüp izini nasıl süreceğimi de hesaba katıyorum.',
+  'Açık kaynak projelerimde ise yapay zekâ destekli kod araçlarının bir projeyi nasıl anlayabileceği üzerine çalışıyorum.',
+].join(' ');
 const socialLinks = [
   { name: 'GitHub', href: githubProfile },
   { name: 'LinkedIn', href: 'https://www.linkedin.com/in/berkay-kaplan-133b35245/' },

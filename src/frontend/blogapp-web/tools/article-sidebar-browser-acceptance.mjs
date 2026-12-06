@@ -168,9 +168,11 @@ try {
     const introParagraphs = await cdp.evaluate(`Array.from(document.querySelectorAll('main article #kisa-profil p'),
       paragraph => paragraph.textContent.trim())`);
     assert.deepEqual(introParagraphs, [
-      'Bilgisayar mühendisliği mezunuyum. .NET ile servisler, Next.js ile web ve React Native ile mobil uygulamalar geliştiriyorum.',
-      'Açık kaynak çalışmalarımda, yapay zekâ ajanlarının kodu anlamasına ve değişikliklerin etkisini doğrulamasına yardımcı olan araçlara odaklanıyorum.',
-    ], 'The previous default is replaced by the two About intro paragraphs');
+      'Merhaba, ben Berkay. Ağırlıklı olarak .NET ile backend sistemleri geliştiriyorum. ' +
+      'Yazılım güvenliğine olan ilgim, geliştirdiğim sistemlere farklı bir gözle bakmamı sağlıyor. ' +
+      'Bir özelliği tasarlarken kimin hangi işlemi yapabileceğini ve bir sorun çıktığında geriye dönüp izini nasıl süreceğimi de hesaba katıyorum. ' +
+      'Açık kaynak projelerimde ise yapay zekâ destekli kod araçlarının bir projeyi nasıl anlayabileceği üzerine çalışıyorum.',
+    ], 'The About intro matches the approved paragraph');
     assert.equal(await cdp.evaluate(`${query('main article #about-projects-title')}.textContent.trim()`), 'Projeler');
     const repositoryUrls = await cdp.evaluate(`Array.from(document.querySelectorAll(${JSON.stringify(portfolioLinks)}), link => link.href).sort()`);
     assert.deepEqual(repositoryUrls, expectedRepositoryUrls, 'The portfolio links to the eight approved repositories');

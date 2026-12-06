@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from agent_core.analysis.runner import run_article_analysis
 from agent_core.budget.guard import BudgetGuard
 from agent_core.budget.policy import BudgetPolicy, Deadline
 from agent_core.budget.store import PolicyBudgetStore
@@ -368,7 +369,22 @@ def test_literal_code_block_can_use_one_nontrivial_quote_without_requoting_every
     assert result.answer == source
 
 
-def test_actual_qa_graph_accepts_cross_language_evidence_without_literal_question_overlap():
+@pytest.mark.parametrize("run_article", [run_article_qa, run_article_analysis], ids=["fast", "analysis"])
+@pytest.mark.parametrize(("verdicts", "max_model_calls", "expected_calls", "expected_answer", "status"), [
+    (("valid",), 4, 1, True, "completed"),
+    (("fenced",), 4, 1, True, "completed"),
+    (("missing", "valid"), 4, 2, True, "completed"),
+    (("missing", "missing"), 4, 2, False, "completed"),
+    (("missing",), 2, 1, False, "completed"),
+    (("malformed", "cancelled"), 4, 2, False, "cancelled"),
+    (("provider_error",), 4, 1, False, "failed"),
+    (("missing", "transient", "valid"), 4, 2, False, "failed"),
+    (("oversized-draft",), 4, 0, False, "completed"),
+], ids=["valid", "fenced-json", "recovers", "abstains", "retry-budget-exhausted", "cancelled", "provider-error",
+        "retry-provider-error", "oversized-draft"])
+def test_article_graphs_verify_cross_language_evidence(
+    run_article, verdicts, max_model_calls, expected_calls, expected_answer, status,
+):
     case = CORPUS[0]
     snapshot = ArticleSnapshot(article_id="article-1", article_revision=1, slug="queue", title="Kuyruk davranışı",
         content=case["source"], content_hash=compute_content_hash(case["source"]), fetched_at=NOW)
@@ -377,9 +393,13 @@ def test_actual_qa_graph_accepts_cross_language_evidence_without_literal_questio
         heading_path=[snapshot.title], anchor="queue", language="tr")
     context = ExecutionContext(run_id="cross-language", conversation_id="conversation", question=case["question"],
         language="en", article_id=snapshot.article_id, article_revision=1, article_content_hash=snapshot.content_hash,
-        article_snapshot=snapshot, budget_profile=BudgetProfile(name="test", max_model_calls=4,
+        article_snapshot=snapshot, budget_profile=BudgetProfile(name="test", max_model_calls=max_model_calls,
             max_total_tokens=24000, max_tool_calls=8, max_duration_seconds=30))
     published = []
+    verification_calls = []
+    draft = case["answer"]
+    if verdicts == ("oversized-draft",):
+        draft = " ".join(f"Unverified detail number {index}." for index in range(33))
 
     class Progress:
         async def publish(self, event): published.append(event)
@@ -390,22 +410,104 @@ def test_actual_qa_graph_accepts_cross_language_evidence_without_literal_questio
 
     class Model:
         async def stream_complete(self, request, *, cancel, on_delta):
-            await on_delta(case["answer"])
+            await on_delta(draft)
             assert not any(event.kind is ProgressKind.GENERATION_DELTA for event in published)
-            return response(case["answer"])
+            return response(draft)
         async def complete(self, request, *, cancel):
             assert not any(event.kind is ProgressKind.GENERATION_DELTA for event in published)
+            kind = verdicts[len(verification_calls)]
+            verification_calls.append(kind)
+            if kind == "missing":
+                return response('{"segments":[]}')
+            if kind == "malformed":
+                return response("An invalid verdict")
+            if kind in {"cancelled", "provider_error"}:
+                raise PortError(AgentErrorCode(kind), "Model call interrupted", port="test")
+            if kind == "transient":
+                raise PortError(AgentErrorCode.PROVIDER_ERROR, "Temporary model error", port="test", retryable=True)
             bindings = verdict(case["answer"], case["source"], supported=True)
             for item in bindings["segments"]:
                 item["answers_question"] = True
+            payload = json.dumps(bindings)
+            return response(f"```json\n{payload}\n```" if kind == "fenced" else payload)
+
+    result = asyncio.run(run_article(context, None, model=Model(), retriever=Retriever(), progress=Progress()))
+    assert result.outcome.status.value == status
+    assert len(verification_calls) == expected_calls
+    deltas = "".join(event.message for event in published if event.kind is ProgressKind.GENERATION_DELTA)
+    if status != "completed":
+        assert not deltas
+        assert result.outcome.error_code == (AgentErrorCode.PROVIDER_ERROR if status == "failed" else None)
+        return
+
+    assert result.outcome.usage.total_tokens == 150 * (1 + expected_calls)
+    assert deltas == result.outcome.answer
+    if expected_answer:
+        assert case["answer"] in deltas
+        assert len(result.outcome.citations) == 1
+    else:
+        assert "could not verify" in deltas
+        assert split_answer(draft)[0].text not in deltas
+        assert result.outcome.citations == []
+
+
+@pytest.mark.parametrize(("count", "size"), [(45, 240), (20, 960)], ids=["many-sources", "long-sources"])
+def test_analysis_generates_and_verifies_with_the_same_bounded_article_evidence(count, size):
+    answer = "Alpha coordinates the internal service."
+    quote = "Alpha coordinates the internal service."
+    source_text = "Concrete practice uses an internal service. " * 25
+    late_heading_index = count - 4
+    sources = [(quote if index == 0 else f"Paragraph {index}.") + " " + source_text
+               for index in range(count)]
+    sources[late_heading_index] = "Delta ensures ordering. " + sources[late_heading_index]
+    sources = [source[:size] for source in sources]
+    article = "\n\n".join(sources)
+    snapshot = ArticleSnapshot(article_id="article-1", article_revision=1, slug="services", title="Services",
+        content=article, content_hash=compute_content_hash(article), fetched_at=NOW, language="en")
+    records = [IndexedChunk(chunk=ArticleChunk(article_id=snapshot.article_id, article_revision=1,
+        chunk_index=index, content=text, char_start=0, char_end=len(text)), content_hash=snapshot.content_hash,
+        heading_path=[snapshot.title], anchor=f"section-{index}", language="en")
+        for index, text in enumerate(sources)]
+    context = ExecutionContext(run_id="analysis-context-bound", conversation_id="conversation",
+        question="How are alpha operations coordinated? Which beta mechanism tracks change? "
+                 "Where is gamma capacity enforced? Explain delta ordering.", language="en",
+        article_id=snapshot.article_id, article_revision=1, article_content_hash=snapshot.content_hash,
+        article_snapshot=snapshot, budget_profile=BudgetProfile(name="standard", max_model_calls=16,
+            max_total_tokens=32000, max_tool_calls=16, max_duration_seconds=30))
+    generated_sources = []
+
+    class Retriever:
+        offset = 0
+
+        async def ensure_indexed(self, *args, **kwargs):
+            return IndexResult(snapshot.article_id, 1, len(records), False)
+
+        async def retrieve(self, query, *, top_k, **kwargs):
+            results = records[self.offset:self.offset + top_k]
+            self.offset += len(results)
+            return results
+
+    class Model:
+        async def stream_complete(self, request, *, cancel, on_delta):
+            generated_sources.extend(item["text"] for item in json.loads(request.prompt)["context"])
+            return response(answer)
+
+        async def complete(self, request, *, cancel):
+            verified_sources = [item["text"] for item in json.loads(request.prompt)["sources"]]
+            assert verified_sources == generated_sources
+            bindings = verdict(answer, quote, supported=True)
+            bindings["segments"][0]["answers_question"] = True
             return response(json.dumps(bindings))
 
-    result = asyncio.run(run_article_qa(context, None, model=Model(), retriever=Retriever(), progress=Progress()))
-    assert case["answer"] in result.outcome.answer
-    assert len(result.outcome.citations) == 1 and result.outcome.usage.total_tokens == 300
-    assert any(event.kind is ProgressKind.GENERATION_DELTA for event in published)
+    result = asyncio.run(run_article_analysis(context, None, model=Model(), retriever=Retriever()))
+    assert result.outcome.status.value == "completed"
+    assert answer in result.outcome.answer
+    assert 0 < len(generated_sources) < count
+    assert records[late_heading_index].chunk.content in generated_sources
+    assert len(result.outcome.citations) == 1
 
 
+@pytest.mark.parametrize("run_article", [run_article_qa, run_article_analysis], ids=["fast", "analysis"])
 @pytest.mark.parametrize(("question", "source", "draft", "answering_segments", "expected_citations"), [
     ("What is the recommended queue range?", "The recommended queue size range is 100 to 1000.",
      "The recommended queue size range is 100–1,000.", {"A1"}, 1),
@@ -428,8 +530,8 @@ def test_actual_qa_graph_accepts_cross_language_evidence_without_literal_questio
      "Arşiv günlüklerinde parola bulunmuyor.", {"A1"}, 1),
 ], ids=["localized-range", "irrelevant-supported-context", "rejected-answer-number", "rejected-answer-url",
         "english-source-insufficiency", "turkish-source-insufficiency", "english-negative-fact", "turkish-negative-fact"])
-def test_actual_qa_graph_publishes_only_source_supported_answers(
-    question, source, draft, answering_segments, expected_citations,
+def test_article_graphs_publish_only_source_supported_answers(
+    run_article, question, source, draft, answering_segments, expected_citations,
 ):
     snapshot = ArticleSnapshot(article_id="article-qa", article_revision=1, slug="test", title="Test article",
         content=source, content_hash=compute_content_hash(source), fetched_at=NOW, language="en")
@@ -459,11 +561,12 @@ def test_actual_qa_graph_publishes_only_source_supported_answers(
             if not answering_segments:
                 # The actual verifier discarded the abstention but accepted the exact background quote.
                 bindings["segments"][0] = {"id": "A1", "supported": False, "evidence": []}
-            for item in bindings["segments"]:
-                item["answers_question"] = item["id"] in answering_segments
+            if "answers_question" in request.system:
+                for item in bindings["segments"]:
+                    item["answers_question"] = item["id"] in answering_segments
             return response(json.dumps(bindings))
 
-    result = asyncio.run(run_article_qa(context, None, model=Model(), retriever=Retriever(), progress=Progress()))
+    result = asyncio.run(run_article(context, None, model=Model(), retriever=Retriever(), progress=Progress()))
     assert result.outcome.status.value == "completed"
     assert result.outcome.usage.total_tokens == 300
     if expected_citations:

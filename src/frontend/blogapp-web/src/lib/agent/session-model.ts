@@ -110,7 +110,7 @@ export type RestoreVerdict =
   | { ok: true }
   | { ok: false; reason: 'run_mismatch' | 'topic_mismatch' | 'article_mismatch' };
 
-function sameId(a: string, b: string): boolean {
+export function sameId(a: string, b: string): boolean {
   return a.trim().toLowerCase() === b.trim().toLowerCase();
 }
 

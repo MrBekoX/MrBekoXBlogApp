@@ -18,8 +18,9 @@ from pydantic import ValidationError
 import routing_helpers
 from routing_helpers import make_context, run
 
+from agent_core.entrypoints import execute_plan, prepare_and_route
 from agent_core.errors import AgentErrorCode, PortError
-from agent_core.models import AgentMode, ModePreference, RouteDecision, RunIntent, SourceScope
+from agent_core.models import AgentMode, ModePreference, RouteDecision, RunIntent, RunStatus, SourceScope
 from agent_core.ports import ModelResponse, ModelUsage
 from agent_core.routing import (
     clarification_question_for,
@@ -122,7 +123,7 @@ def test_long_multi_part_question_without_research_signal_stays_analysis() -> No
 # --- Ölçüt 4 + kabul: güncellik sorusu (needs_web + deep_research) ---
 
 def test_freshness_question_requires_web_and_research_mode() -> None:
-    context = make_context(question="asyncio kuyruk sınırı için güncel öneri nedir?")
+    context = make_context(question="asyncio kuyruk sınırı için güncel öneri nedir?", article_id="post-1")
 
     decision = decide(context)
 
@@ -144,6 +145,141 @@ def test_update_action_verb_is_not_freshness() -> None:
 
 
 # --- Ölçüt 3: karşılaştırma → analysis ---
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        'Bu makalede anlatılan "Claude Mods" özelliğini Claude ile yaptığım bilimsel araştırmalarda nasıl kullanırım?',
+        'Makalede anlatılan "Claude Mods" özelliğini Claude ile yaptığım bilimsel araştırmalarda nasıl kullanırım?',
+        "How can I use Claude Mods in my scientific research?",
+    ],
+)
+def test_applying_an_article_feature_to_a_scenario_stays_in_article_scope(question: str) -> None:
+    decision = decide(make_context(question=question, article_id="post-1"))
+
+    assert decision.selected_mode is AgentMode.ANALYSIS
+    assert decision.intent is RunIntent.COMPARE
+    assert decision.source_scope is SourceScope.ARTICLE
+    assert decision.needs_web is False
+    assert decision.needs_clarification is False
+
+
+@pytest.mark.parametrize(
+    "question",
+    ["Örneği açıkla.", "Sınırlı kuyruk nasıl çalışır?", "Bu özellik ne yapıyor?"],
+)
+def test_turkish_explanation_requests_route_to_analysis(question: str) -> None:
+    decision = decide(make_context(question=question, article_id="post-1"))
+
+    assert decision.selected_mode is AgentMode.ANALYSIS
+    assert decision.intent is RunIntent.EXPLAIN
+    assert decision.needs_web is False
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "Bu özelliği araştır.",
+        "Bu özelliği araştırır mısın?",
+        "Bu özelliği resmî belgelere dayanarak açıkla.",
+        "Resmî Claude Code belgelerine göre Mods özelliğinin kapsamı nedir?",
+        "Bu özelliğin verimliliğe etkisini ölçen bağımsız bir çalışma var mı?",
+        "Explain this feature using the official documentation.",
+        "According to the article, what does Mods do? Cite the official documentation.",
+        "Claude Code'un en yeni sürümü nedir?",
+    ],
+)
+def test_research_and_external_evidence_requests_route_to_deep_research(question: str) -> None:
+    decision = decide(make_context(question=question, article_id="post-1"))
+
+    assert decision.selected_mode is AgentMode.DEEP_RESEARCH
+    assert decision.intent is RunIntent.RESEARCH
+    assert decision.source_scope is SourceScope.ARTICLE_AND_WEB
+    assert decision.needs_web is True
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        'Makalede "Araştır" komutunun adı nedir?',
+        "Makalede “Deep Research” özelliğinin adı nedir?",
+        "Makalede anlatılan 'Güncel' modunun tam adı nedir?",
+        "Makalede geçen bilimsel araştırma örneğinin adı nedir?",
+        "Makalede adı geçen bağımsız bir çalışmanın başlığı nedir?",
+        "Makaleye göre bağımsız çalışmanın başlığı nedir?",
+        "Makaleye göre bağımsız çalışma var mı?",
+        "Makaleye göre güncel sürüm nedir?",
+        "What is the name of the scientific research example?",
+        "According to the article, what is the title of the independent study?",
+        "According to the article, is there an independent study?",
+    ],
+)
+def test_research_terms_in_lookup_questions_do_not_request_the_web(question: str) -> None:
+    decision = decide(make_context(question=question, article_id="post-1"))
+
+    assert decision.selected_mode is AgentMode.FAST
+    assert decision.source_scope is SourceScope.ARTICLE
+    assert decision.needs_web is False
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "Bu özelliği web kullanmadan araştır.",
+        "Güncel sürümü sadece bu makaleye dayanarak açıkla.",
+        "Research this feature without using the web.",
+        "Using only the article, explain the latest version.",
+    ],
+)
+def test_auto_respects_an_explicitly_local_source_scope(question: str) -> None:
+    decision = decide(make_context(question=question, article_id="post-1"))
+
+    assert decision.selected_mode is not AgentMode.DEEP_RESEARCH
+    assert decision.source_scope is SourceScope.ARTICLE
+    assert decision.needs_web is False
+
+
+@pytest.mark.parametrize("topic", [None, "auto"], ids=["legacy-topicless", "current-auto-topic"])
+@pytest.mark.parametrize(
+    ("question", "language", "missing_context_text"),
+    [
+        ("Bu özelliği araştır.", "tr", "makale bağlamını"),
+        ("Research this feature.", "en", "article context"),
+    ],
+)
+def test_auto_research_without_an_article_completes_with_a_context_request(
+    topic: str | None, question: str, language: str, missing_context_text: str,
+) -> None:
+    context = make_context(question=question, language=language, conversation_topic=topic)
+    prepared = run(prepare_and_route(context))
+
+    assert prepared.route.selected_mode is AgentMode.FAST
+    assert prepared.route.intent is RunIntent.GENERAL
+    assert prepared.route.source_scope is SourceScope.GENERAL
+    assert prepared.route.needs_web is False
+
+    # A model or tool call would fail immediately. The response needs only routing facts.
+    outcome = run(execute_plan(prepared, model=None, web_tools=None))
+
+    assert outcome.status is RunStatus.COMPLETED
+    assert outcome.run_intent is RunIntent.GENERAL
+    assert outcome.source_scope is SourceScope.GENERAL
+    assert outcome.answer and missing_context_text in outcome.answer.casefold()
+    assert not outcome.citations
+    assert outcome.usage.model_calls == 0
+
+
+def test_explicit_research_without_an_article_keeps_existing_validation() -> None:
+    prepared = run(prepare_and_route(make_context(mode_preference="deep_research")))
+
+    assert prepared.route.selected_mode is AgentMode.DEEP_RESEARCH
+    assert prepared.route.needs_web is True
+
+    outcome = run(execute_plan(prepared, model=None, web_tools=None))
+
+    assert outcome.status is RunStatus.FAILED
+    assert outcome.error_code is AgentErrorCode.CONFIG_ERROR
+
 
 def test_comparison_question_routes_to_analysis_with_compare_intent() -> None:
     context = make_context(

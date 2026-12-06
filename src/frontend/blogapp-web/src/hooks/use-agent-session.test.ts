@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { AgentRunAccepted, AgentRunEvent, AgentRunStatus } from '@/types/agent';
+import type {
+  AgentConversationTopic, AgentModePreference, AgentResearchRequest, AgentRunAccepted, AgentRunEvent, AgentRunStatus,
+} from '@/types/agent';
 
 // This Node harness supplies hook primitives, not session behavior. Tests execute
 // the production hook, replay and recovery coordinator with controlled HTTP/timers.
@@ -81,23 +83,27 @@ const status = (state: 'Accepted' | 'Completed'): AgentRunStatus => ({
 });
 const terminal: AgentRunEvent = { eventSequence: 2, messageId: 'm', messageType: 'agent.run.completed',
   occurredAt: '2026-10-24T00:00:01Z' };
-const options = {
-  storageKey: 'test-scope', topic: 'auto', lang: 'en', streamLiveAnswer: true,
+let composerArticleContext: Pick<AgentResearchRequest, 'articleId' | 'selectedText'>;
+const panelOptions = (topic: AgentConversationTopic, composerPreference: AgentModePreference = 'auto') => ({
+  storageKey: 'test-scope', topic, lang: 'en', streamLiveAnswer: true,
   validateRestoredRun: () => true,
-  buildRequest: (input) => buildAgentRequest({ ...input, topic: 'auto', language: 'en', modePreference: input.modePreference ?? 'auto' }),
-} satisfies UseAgentSessionOptions;
+  buildRequest: (input) => buildAgentRequest({ ...input, ...composerArticleContext,
+    topic, language: 'en', modePreference: input.modePreference ?? composerPreference }),
+} satisfies UseAgentSessionOptions);
+const options = panelOptions('auto');
 function deferred<T>() {
   let resolve!: (value: T) => void;
   const promise = new Promise<T>((done) => { resolve = done; });
   return { promise, resolve };
 }
-const render = () => hooks.render(() => useAgentSession(options));
+const render = (configuration = options) => hooks.render(() => useAgentSession(configuration));
 
 describe('agent session request and recovery wiring', () => {
   beforeEach(() => {
     vi.useFakeTimers();
     vi.resetAllMocks();
     hooks.reset();
+    composerArticleContext = {};
     api.sendMessage.mockResolvedValue(accepted);
     api.getRun.mockResolvedValue(status('Accepted'));
     api.getEvents.mockResolvedValue({ events: [], hasMore: false });
@@ -122,6 +128,62 @@ describe('agent session request and recovery wiring', () => {
       expect(api.sendMessage.mock.calls[0][0].modePreference).toBe(mode);
       expect(api.startResearch).not.toHaveBeenCalled();
     }
+  });
+
+  it.each([['auto', false], ['who_am_i', false], ['who_am_i', true]] as const)(
+    'retries the %s deep preference through messages when restored = %s', async (topic, restored) => {
+      const configuration = panelOptions(topic, 'deep_research');
+      const originalFailure: AgentRunStatus = { ...status('Completed'), status: 'Failed',
+        conversationTopic: topic, modePreference: 'deep_research' };
+      api.getRun.mockResolvedValue(originalFailure);
+      api.startResearch.mockResolvedValue(accepted);
+      if (restored) {
+        const storage = new Map([[configuration.storageKey, RUN]]);
+        vi.stubGlobal('window', { localStorage: { getItem: (key: string) => storage.get(key) ?? null,
+          setItem: (key: string, value: string) => storage.set(key, value), removeItem: (key: string) => storage.delete(key) } });
+      }
+      const session = render(configuration); hooks.flushEffects();
+      if (!restored) expect(await session.submit('Question', false)).toBe(true);
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(await render(configuration).retryLast()).toBe(true);
+      expect(api.startResearch).not.toHaveBeenCalled();
+      expect(api.sendMessage).toHaveBeenCalledTimes(restored ? 1 : 2);
+      expect(api.sendMessage).toHaveBeenLastCalledWith(expect.objectContaining({
+        conversationTopic: topic, modePreference: 'deep_research',
+      }));
+    },
+  );
+
+  it.each(['413c38de-459f-43ec-900a-b62ed1a3d541', '413C38DE-459F-43EC-900A-B62ED1A3D541'])(
+    'retries the original selection after the composer changes and GET returns article %s', async (articleId) => {
+      composerArticleContext = { articleId: '413c38de-459f-43ec-900a-b62ed1a3d541', selectedText: 'Original selection' };
+      api.getRun.mockResolvedValue({ ...status('Completed'), status: 'Failed', articleId });
+      const session = render(); hooks.flushEffects();
+      expect(await session.submit('Question', false)).toBe(true);
+      await vi.advanceTimersByTimeAsync(0);
+
+      composerArticleContext = { articleId: 'article-other', selectedText: 'Other selection' };
+      expect(await render().retryLast()).toBe(true);
+      const [original, retry] = api.sendMessage.mock.calls.map(([body]) => body);
+      expect(retry).toMatchObject({ articleId, selectedText: original.selectedText });
+      expect(retry.idempotencyKey).not.toBe(original.idempotencyKey);
+    },
+  );
+
+  it.each([null, 'article-original'])('retries a restored article scope %s without an invented selection', async (articleId) => {
+    const storage = new Map([[options.storageKey, RUN]]);
+    vi.stubGlobal('window', { localStorage: { getItem: (key: string) => storage.get(key) ?? null,
+      setItem: (key: string, value: string) => storage.set(key, value), removeItem: (key: string) => storage.delete(key) } });
+    composerArticleContext = { articleId: 'article-other', selectedText: 'Other selection' };
+    api.getRun.mockResolvedValue({ ...status('Completed'), status: 'Failed', articleId });
+    render(); hooks.flushEffects();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(await render().retryLast()).toBe(true);
+    const body = api.sendMessage.mock.calls[0][0];
+    expect(body.articleId).toBe(articleId ?? undefined);
+    expect(body.selectedText).toBeUndefined();
   });
 
   it('keeps a provisional deadline failure active until a newer worker terminal arrives', async () => {

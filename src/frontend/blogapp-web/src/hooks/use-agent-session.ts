@@ -32,6 +32,7 @@ import type {
   AgentConversationTopic,
   AgentPhase,
   AgentModePreference,
+  AgentResearchRequest,
   AgentRunAccepted,
   AgentRunEvent,
   AgentRunStatus,
@@ -43,7 +44,7 @@ import {
   isWaitingInputKind,
   type AgentStepVM,
 } from '@/components/agent/agent-steps-model';
-import type { AgentRequestPlan } from '@/lib/agent/topic';
+import { topicAllowsArticleContext, topicAllowsResearch, type AgentRequestPlan } from '@/lib/agent/topic';
 import { replayEventPages } from '@/lib/agent/replay';
 import { openRunChannel, type ChannelState } from '@/lib/agent/run-channel';
 import { createTerminalRecovery } from '@/lib/agent/terminal-recovery';
@@ -57,6 +58,7 @@ import {
   liveAnswerFor,
   mergePhase,
   phaseFromStatus,
+  sameId,
   submitErrorKind,
   terminalLabel,
 } from '@/lib/agent/session-model';
@@ -77,12 +79,15 @@ const MAX_INGEST_PASSES = 3;
 const RESTORE_ATTEMPTS = 3;
 const RESTORE_RETRY_MS = 1500;
 
+type ArticleContext = Pick<AgentResearchRequest, 'articleId' | 'selectedText'>;
+
 /** Sohbetteki tek çalışma (soru + canlı durum + terminal sonuç). */
 export interface AgentTurn {
   runId: string;
   question: string;
   isResearch: boolean;
   modePreference?: AgentModePreference;
+  submittedArticleContext?: ArticleContext;
   phase: AgentPhase;
   status: AgentRunStatus | null;
   /** Canlı yanıt: generation_delta parçalarının birleşimi (foldDeltaText).
@@ -471,7 +476,7 @@ export function useAgentSession(options: UseAgentSessionOptions) {
     // Çalışma sürerken adım alanı açık başlar; terminal kayıt kapalı gelir.
     setStepsOpen(!terminal);
     const preference = originalModePreference(status);
-    setTurns([{ runId, question: status.question ?? '', isResearch: preference === 'deep_research',
+    setTurns([{ runId, question: status.question ?? '', isResearch: topicAllowsResearch(topic) && preference === 'deep_research',
       modePreference: preference, phase, status }]);
     const latest = textsRef.current;
     if (terminal) announce(provisional ? latest.t.statusReconciling : terminalLabel(phase, latest.t));
@@ -539,7 +544,7 @@ export function useAgentSession(options: UseAgentSessionOptions) {
   }, [isRunActive, hasSteps]);
 
   const startRun = useCallback(
-    (accepted: AgentRunAccepted, questionText: string, isResearch: boolean, preference: AgentModePreference) => {
+    (accepted: AgentRunAccepted, plan: Extract<AgentRequestPlan, { ok: true }>) => {
       // Yeni çalışma: replay imlecini sıfırla; devam eden geri yükleme bayatlar.
       epochRef.current += 1;
       terminalRecoveryRef.current?.dispose();
@@ -569,7 +574,15 @@ export function useAgentSession(options: UseAgentSessionOptions) {
       }
       setTurns((prev) => [
         ...prev,
-        { runId: accepted.runId, question: questionText, isResearch, modePreference: preference, phase: 'accepted', status: null },
+        {
+          runId: accepted.runId,
+          question: plan.body.question,
+          isResearch: plan.endpoint === 'research',
+          modePreference: plan.endpoint === 'research' ? 'deep_research' : plan.body.modePreference,
+          submittedArticleContext: { articleId: plan.body.articleId, selectedText: plan.body.selectedText },
+          phase: 'accepted',
+          status: null,
+        },
       ]);
     },
     [storageKey],
@@ -577,7 +590,8 @@ export function useAgentSession(options: UseAgentSessionOptions) {
 
   /** Soru gönderir; kabul edilirse true (çağıran besteciyi temizler). */
   const submit = useCallback(
-    async (questionText: string, deepResearch: boolean, retryPreference?: AgentModePreference): Promise<boolean> => {
+    async (questionText: string, deepResearch: boolean, retryPreference?: AgentModePreference,
+      retryArticleContext?: ArticleContext): Promise<boolean> => {
       const trimmed = questionText.trim();
       if (!trimmed || submittingOperationRef.current || submitting || isRunActive) return false;
 
@@ -596,6 +610,10 @@ export function useAgentSession(options: UseAgentSessionOptions) {
         return false;
       }
 
+      if (retryArticleContext && topicAllowsArticleContext(topic)) {
+        candidate.body.articleId = retryArticleContext.articleId;
+        candidate.body.selectedText = retryArticleContext.selectedText;
+      }
       const plan = submissionIdentityRef.current.prepare(candidate);
       const operation = {};
       submittingOperationRef.current = operation;
@@ -615,8 +633,7 @@ export function useAgentSession(options: UseAgentSessionOptions) {
 
         if (!isCurrent()) return false;
         submissionIdentityRef.current.complete(plan);
-        startRun(accepted, trimmed, deepResearch,
-          plan.endpoint === 'research' ? 'deep_research' : plan.body.modePreference);
+        startRun(accepted, plan);
         announce(t.statusAccepted);
 
         // Kabul hemen projection'a düşmüş olabilir; ilk replay'i çek.
@@ -678,8 +695,17 @@ export function useAgentSession(options: UseAgentSessionOptions) {
     if (!text.trim()) return Promise.resolve(false);
     const preference = activeTurn.modePreference ?? (activeTurn.status
       ? originalModePreference(activeTurn.status) : activeTurn.isResearch ? 'deep_research' : 'auto');
-    return submit(text, preference === 'deep_research', preference);
-  }, [activeTurn, finalVerificationUnavailable, submit]);
+    const submitted = activeTurn.submittedArticleContext;
+    const submittedArticleId = submitted?.articleId;
+    const acceptedArticleId = activeTurn.status?.articleId;
+    const articleId = acceptedArticleId === undefined ? submittedArticleId : acceptedArticleId ?? undefined;
+    // The status API omits selected text. A fresh turn can reuse its own selection
+    // only while it still points to the accepted article.
+    const sameArticle = articleId === submittedArticleId
+      || (articleId !== undefined && submittedArticleId !== undefined && sameId(articleId, submittedArticleId));
+    const selectedText = sameArticle ? submitted?.selectedText : undefined;
+    return submit(text, activeTurn.isResearch && topicAllowsResearch(topic), preference, { articleId, selectedText });
+  }, [activeTurn, finalVerificationUnavailable, submit, topic]);
 
   /** B9 needs_input: beklenen input sürümü (needs_input olayının event_sequence'i)
    * doğrulanarak devam isteği. Çalışma terminal olmadığından abonelik sürer. */

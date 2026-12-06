@@ -504,47 +504,78 @@ class JobStore:
     async def claim_outbox_batch(
         self, *, limit: int, lease_seconds: float = 30.0
     ) -> list[asyncpg.Record]:
-        """Yayınlamayı bekleyen kayıtları lease ile ayırır (FOR UPDATE SKIP LOCKED).
+        """Lease only the earliest unpublished event of each run.
 
-        Aynı kaydı birden fazla relay'in kontrolsüz almasını engeller; relay
-        çökmesinde kayıt ``claimed_until`` bitiminde tekrar alınır. Confirm
-        gelmeyen kayıt beklemede kalır (plan B3 publisher kuralı).
+        Rank before filtering active leases so another relay cannot claim a
+        successor while the first event is leased or locked. Events without a
+        run ID are independent and keep their creation order.
         """
 
         async with self._pool.acquire() as conn:
             return await conn.fetch(
-                f"UPDATE {self._schema}.outbox_events SET "
-                "publish_attempts = publish_attempts + 1, "
-                "claimed_until = now() + make_interval(secs => $2) "
-                "WHERE outbox_id IN ("
-                f"  SELECT outbox_id FROM {self._schema}.outbox_events "
-                "  WHERE published_at IS NULL AND (claimed_until IS NULL OR claimed_until < now()) "
-                "  ORDER BY created_at, outbox_id "
-                "  LIMIT $1 "
-                "  FOR UPDATE SKIP LOCKED) "
-                "RETURNING outbox_id, message_id, message_type, exchange, routing_key, envelope",
+                f"""
+                WITH ranked AS (
+                    SELECT outbox_id, row_number() OVER (
+                        PARTITION BY envelope->>'run_id',
+                            CASE WHEN envelope->>'run_id' IS NULL THEN outbox_id END
+                        ORDER BY CASE WHEN jsonb_typeof(envelope->'payload'->'event_sequence') = 'number'
+                            THEN (envelope->'payload'->>'event_sequence')::numeric END,
+                            created_at, outbox_id
+                    ) AS run_position
+                    FROM {self._schema}.outbox_events
+                    WHERE published_at IS NULL
+                ), claimable AS (
+                    SELECT event.outbox_id
+                    FROM {self._schema}.outbox_events AS event
+                    JOIN ranked ON ranked.outbox_id = event.outbox_id AND ranked.run_position = 1
+                    WHERE event.published_at IS NULL
+                        AND (event.claimed_until IS NULL OR event.claimed_until < now())
+                    ORDER BY event.created_at, event.outbox_id
+                    LIMIT $1
+                    FOR UPDATE OF event SKIP LOCKED
+                ), claimed AS (
+                    UPDATE {self._schema}.outbox_events AS event
+                    SET publish_attempts = event.publish_attempts + 1,
+                        claimed_until = now() + make_interval(secs => $2)
+                    FROM claimable
+                    WHERE event.outbox_id = claimable.outbox_id
+                    RETURNING event.outbox_id, event.message_id, event.message_type, event.exchange,
+                        event.routing_key, event.envelope, event.created_at, event.publish_attempts
+                )
+                SELECT outbox_id, message_id, message_type, exchange, routing_key, envelope, publish_attempts
+                FROM claimed
+                ORDER BY created_at, outbox_id
+                """,
                 limit,
                 lease_seconds,
             )
 
-    async def mark_outbox_published(self, outbox_id: uuid.UUID) -> None:
+    async def mark_outbox_published(self, outbox_id: uuid.UUID, *, publish_attempts: int) -> bool:
+        """Persist confirmation only for the current unpublished claim."""
         async with self._pool.acquire() as conn:
-            await conn.execute(
+            updated = await conn.fetchval(
                 f"UPDATE {self._schema}.outbox_events SET published_at = now(), "
-                "claimed_until = NULL, last_error = NULL WHERE outbox_id = $1",
+                "claimed_until = NULL, last_error = NULL "
+                "WHERE outbox_id = $1 AND publish_attempts = $2 AND claimed_until IS NOT NULL "
+                "AND published_at IS NULL RETURNING outbox_id",
                 outbox_id,
+                publish_attempts,
             )
+        return updated is not None
 
-    async def record_outbox_failure(self, outbox_id: uuid.UUID, error: str) -> None:
-        """Confirm kaybı/yayın hatası: kayıt beklemede kalır, hata görünür yazılır."""
+    async def record_outbox_failure(self, outbox_id: uuid.UUID, error: str, *, publish_attempts: int) -> bool:
+        """Release only the current unpublished claim and retain its error."""
 
         async with self._pool.acquire() as conn:
-            await conn.execute(
-                f"UPDATE {self._schema}.outbox_events SET last_error = $2, "
-                "claimed_until = NULL WHERE outbox_id = $1",
+            updated = await conn.fetchval(
+                f"UPDATE {self._schema}.outbox_events SET last_error = $3, claimed_until = NULL "
+                "WHERE outbox_id = $1 AND publish_attempts = $2 AND claimed_until IS NOT NULL "
+                "AND published_at IS NULL RETURNING outbox_id",
                 outbox_id,
+                publish_attempts,
                 error,
             )
+        return updated is not None
 
     # ------------------------------------------------- B6: claim / lease / guard
     #

@@ -105,7 +105,7 @@ from .profile.detection import ProfileIdentity
 from .qa.models import QaFlowConfig
 from .qa.runner import run_article_qa
 from .research.runner import run_deep_research
-from .routing import is_multi_part_question, route_for_context
+from .routing import RESEARCH_ARTICLE_REQUIRED_REASON, is_multi_part_question, route_for_context
 from .state.events import usage_record_from_events
 from .web.tools import WebTools
 
@@ -397,12 +397,17 @@ def _web_unavailability_note(language: str, *, wired: bool) -> str:
 
 
 def _clarification_outcome(prepared: PreparedRun, started_at: datetime) -> AgentOutcome:
-    """``needs_clarification`` kararı için ``needs_input`` terminali.
-
-    Eksik bağlam/kişisel bilgi tahminle tamamlanmaz; model çağrısı yapılmaz,
-    kullanıcıya açık soru döner (plan A5).
-    """
+    """Return the clarification without calling the model."""
     question = prepared.route.clarification_question or ""
+    if prepared.route.brief_reason == RESEARCH_ARTICLE_REQUIRED_REASON:
+        # Article context belongs to the next request; the saved run cannot acquire it on resume.
+        return AgentOutcome(
+            selected_mode=prepared.route.selected_mode,
+            status=RunStatus.COMPLETED,
+            answer=question,
+            source_scope=SourceScope.GENERAL,
+            usage=_build_usage(prepared, started_at),
+        )
     return AgentOutcome(
         selected_mode=prepared.route.selected_mode,
         status=RunStatus.NEEDS_INPUT,

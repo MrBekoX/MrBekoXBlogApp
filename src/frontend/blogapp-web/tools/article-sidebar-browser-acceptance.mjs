@@ -145,6 +145,8 @@ try {
   const aboutSource = await aboutSourceResponse.text();
   assert.equal(excludedProfileData.test(aboutSource), false, 'Excluded fixture fields are absent from the raw response');
   assert.equal(/"@type"\s*:\s*"Person"/.test(aboutSource), false, 'Person JSON-LD is absent from the raw response');
+  assert.equal(aboutSource.includes('Bilgisayar mühendisliği mezunu. Web ve mobil uygulamalar geliştiriyor.'), false,
+    'The previous default intro is absent from the raw response');
 
   const aboutArticle = query('main article');
   const profileAgent = query('main article [data-testid="profile-agent-panel"]');
@@ -163,8 +165,12 @@ try {
     await waitFor(`${query('main article h1')}?.textContent.trim() === 'Hakkımda'
       && ${robotsMeta}?.content.split(',').some(value => value.trim() === 'noindex')`,
     'The About heading and noindex metadata are present');
-    assert.equal(await cdp.evaluate(`${query('main article #kisa-profil')}.textContent.trim()`),
-      'Bilgisayar mühendisliği mezunu. Deneme uygulamaları geliştiriyor.');
+    const introParagraphs = await cdp.evaluate(`Array.from(document.querySelectorAll('main article #kisa-profil p'),
+      paragraph => paragraph.textContent.trim())`);
+    assert.deepEqual(introParagraphs, [
+      'Bilgisayar mühendisliği mezunuyum. .NET ile servisler, Next.js ile web ve React Native ile mobil uygulamalar geliştiriyorum.',
+      'Açık kaynak çalışmalarımda, yapay zekâ ajanlarının kodu anlamasına ve değişikliklerin etkisini doğrulamasına yardımcı olan araçlara odaklanıyorum.',
+    ], 'The previous default is replaced by the two About intro paragraphs');
     assert.equal(await cdp.evaluate(`${query('main article #about-projects-title')}.textContent.trim()`), 'Projeler');
     const repositoryUrls = await cdp.evaluate(`Array.from(document.querySelectorAll(${JSON.stringify(portfolioLinks)}), link => link.href).sort()`);
     assert.deepEqual(repositoryUrls, expectedRepositoryUrls, 'The portfolio links to the eight approved repositories');

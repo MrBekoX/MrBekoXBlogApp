@@ -13,6 +13,11 @@ export const dynamic = 'force-dynamic';
 
 const PAGE_TITLE = 'Hakkımda';
 const PAGE_DESCRIPTION = 'Yazılım geliştirme, GitHub’da yayımlanan geliştirici araçları, web ve mobil uygulama projeleri.';
+const LEGACY_ABOUT_INTRO = 'Bilgisayar mühendisliği mezunu. Web ve mobil uygulamalar geliştiriyor.';
+const ABOUT_INTRO = [
+  'Bilgisayar mühendisliği mezunuyum. .NET ile servisler, Next.js ile web ve React Native ile mobil uygulamalar geliştiriyorum.',
+  'Açık kaynak çalışmalarımda, yapay zekâ ajanlarının kodu anlamasına ve değişikliklerin etkisini doğrulamasına yardımcı olan araçlara odaklanıyorum.',
+].join('\n\n');
 const socialLinks = [
   { name: 'GitHub', href: githubProfile },
   { name: 'LinkedIn', href: 'https://www.linkedin.com/in/berkay-kaplan-133b35245/' },
@@ -48,6 +53,9 @@ export const metadata: Metadata = {
 export default async function AboutPage() {
   const profile = await fetchAuthorProfile();
   const summary = profile?.sections.find((section) => section.sectionId === 'kisa-profil');
+  const profileIntro = summary?.body.trim();
+  // Replace the former default while honoring a separately edited profile summary.
+  const intro = !profileIntro || profileIntro === LEGACY_ABOUT_INTRO ? ABOUT_INTRO : profileIntro;
   const projects = profile?.sections.filter((section) => section.kind === 'project') ?? [];
 
   return (
@@ -65,15 +73,9 @@ export default async function AboutPage() {
         <h1 className="glow-text font-[VT323] text-3xl uppercase leading-tight tracking-tight text-white md:text-4xl">
           {PAGE_TITLE}
         </h1>
-        {summary ? (
-          <div id={summary.anchor} className="scroll-mt-6">
-            <ProfileMarkdown content={summary.body} />
-          </div>
-        ) : (
-          <p className="text-sm leading-relaxed text-gray-300">
-            Bilgisayar mühendisliği mezunu. Web ve mobil uygulamalar geliştiriyor.
-          </p>
-        )}
+        <div id={summary?.anchor ?? 'kisa-profil'} className="scroll-mt-6">
+          <ProfileMarkdown content={intro} />
+        </div>
         <nav aria-label="Sosyal hesaplar" className="flex flex-wrap gap-x-4 gap-y-2 pt-1 text-xs">
           {socialLinks.map(({ name, href }) => (
             <a

@@ -52,13 +52,14 @@ const results = [];
 const cases = ['normal', 'lost_terminal_get', 'reconnect', 'restore_research', 'provisional_recovery',
   'provisional_clock_skew', 'provisional_expiry', 'provisional_final_offline', 'lost_waiting_input_notice',
   'scope_switch', 'owner_change'];
-const terminalRestoreCases = ['scope_switch', 'owner_change'];
-const articleAutoKey = 'agent-run:v2:article:fixture-article:auto';
-const articleWhoKey = 'agent-run:v2:article:fixture-article:who_am_i';
+const storedTerminalCases = ['scope_switch', 'owner_change'];
+const articleStorageKeys = ['agent-run:fixture-article', 'agent-run:v2:article:fixture-article:auto',
+  'agent-run:v2:article:fixture-article:who_am_i'];
+const unrelatedProfileKey = 'agent-run:v2:profile:fixture-profile:who_am_i';
 const clients = new Set();
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 function context(name) { return { name, runId: RUN,
-  phase: terminalRestoreCases.includes(name) ? 'Completed' : name === 'restore_research' ? 'Failed' : 'Accepted', seq: 1,
+  phase: storedTerminalCases.includes(name) ? 'Completed' : name === 'restore_research' ? 'Failed' : 'Accepted', seq: 1,
   posts: [], gets: 0, failGets: 0, events: [], eventReads: 0, resumes: [], subscribed: 0, reconnectRejected: false,
   collected: 0, timers: [], sockets: new Set(), until: null, readyTerminal: false }; }
 function later(ctx, ms, action) { ctx.timers.push(setTimeout(action, ms)); }
@@ -84,7 +85,7 @@ const server = http.createServer(async (req, res) => {
   const ctx = current;
   if (url.pathname === '/harness.js') { res.writeHead(200, { 'Content-Type': 'text/javascript' }); res.end(await readFile(path.join(out, 'harness.js'))); return; }
   if (url.pathname === '/') {
-    const storageKeys = ctx.name === 'scope_switch' ? [articleAutoKey, articleWhoKey]
+    const storageKeys = ctx.name === 'scope_switch' ? [...articleStorageKeys, unrelatedProfileKey]
       : ['restore_research', 'owner_change'].includes(ctx.name) ? [`acceptance-${ctx.name}`] : [];
     const seed = storageKeys.map(key => `localStorage.setItem('${key}','${RUN}');`).join('');
     res.writeHead(200, { 'Content-Type': 'text/html', 'Content-Security-Policy':
@@ -200,22 +201,29 @@ try {
       await devToolsFetch(`/json/close/${target.id}`); cdp.close(); cdp = null;
       for (const socket of ctx.sockets) socket.terminate();
     };
-    if (terminalRestoreCases.includes(name)) {
+    if (storedTerminalCases.includes(name)) {
       const answerVisible = 'Boolean(document.body?.textContent?.includes("Verified queue guidance."))';
-      await until(() => cdp.evaluate(answerVisible), `${name}: authorized terminal restoration`);
       if (name === 'scope_switch') {
+        const panel = 'document.querySelector(\'[data-testid="agent-panel"]\')';
+        await until(() => cdp.evaluate(`Boolean((${panel})?.querySelector('textarea'))
+          && ${JSON.stringify(articleStorageKeys)}.every(key => localStorage.getItem(key) === null)`),
+        'Article chat starts empty and clears all obsolete article storage keys');
         const switchTopic = (topic) => cdp.evaluate(`(() => {
           const select = document.querySelector('[data-testid="agent-panel"] select');
           select.value = '${topic}';
           select.dispatchEvent(new Event('change', { bubbles: true }));
         })()`);
-        await switchTopic('who_am_i');
-        await until(() => cdp.evaluate(`!localStorage.getItem('${articleWhoKey}') && !(${answerVisible})`),
-          'wrong-topic restore hidden and discarded');
-        await switchTopic('auto');
-        await until(() => cdp.evaluate(answerVisible), 'return to the original article topic');
-        assert.equal(await cdp.evaluate(`localStorage.getItem('${articleAutoKey}')`), RUN);
+        for (const topic of ['who_am_i', 'auto']) {
+          await switchTopic(topic);
+          await until(() => cdp.evaluate(`(${panel})?.dataset.topic === '${topic}' && !(${answerVisible})`),
+            `Article topic ${topic} ignores legacy runs`);
+        }
+        assert.equal(ctx.gets, 0, 'Article chat must not fetch previously stored runs');
+        assert.equal(ctx.eventReads, 0, 'Article chat must not replay previously stored runs');
+        assert.equal(await cdp.evaluate(`localStorage.getItem('${unrelatedProfileKey}')`), RUN,
+          'Article cleanup leaves the profile storage key intact');
       } else {
+        await until(() => cdp.evaluate(answerVisible), `${name}: authorized terminal restoration`);
         ctx.ownerDenied = true;
         await cdp.evaluate('window.agentAcceptanceLogout()');
         await until(() => cdp.evaluate(`!(${answerVisible}) && !localStorage.getItem('acceptance-owner_change')`),

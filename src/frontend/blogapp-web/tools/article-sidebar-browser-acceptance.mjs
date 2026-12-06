@@ -12,6 +12,7 @@
  * CHROME_BIN can select a locally installed Chrome or Chromium executable.
  */
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdtemp } from 'node:fs/promises';
 import { createRequire } from 'node:module';
@@ -40,10 +41,62 @@ try {
   cdp = await connectCdp(WebSocket, target.webSocketDebuggerUrl, 5000, browser.origin);
   await cdp.send('Page.enable');
   await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] });
-  cdp.on('Fetch.requestPaused', ({ request, requestId }) => {
+  const articleId = '11111111-1111-1111-1111-111111111111';
+  const otherArticleId = '66666666-6666-6666-6666-666666666666';
+  const legacyRuns = [
+    [`agent-run:${articleId}`, randomUUID()],
+    [`agent-run:v2:article:${articleId}:auto`, randomUUID()],
+  ];
+  const messagePosts = [];
+  const runReads = [];
+  const runs = new Map();
+  const makeRun = (request, runId = randomUUID()) => {
+    const conversationId = request.conversationId ?? randomUUID();
+    const accepted = { runId, conversationId, replay: false,
+      turnSequence: 1 + messagePosts.filter(post => post.accepted.conversationId === conversationId).length,
+      acceptedAt: new Date().toISOString(), deadlineAt: new Date(Date.now() + 60000).toISOString() };
+    runs.set(runId, {
+      ...accepted,
+      status: 'Completed', lastEventSequence: 1,
+      question: request.question, articleId: request.articleId, conversationTopic: request.conversationTopic,
+      modePreference: 'auto', selectedMode: 'fast', language: 'en',
+      result: { status: 'completed', answer: 'Synthetic article response.', citations: [] },
+    });
+    return accepted;
+  };
+  for (const [, runId] of legacyRuns) {
+    makeRun({ articleId, question: 'Legacy article response', conversationTopic: 'auto' }, runId);
+  }
+  let fixtureError;
+  const fulfillJson = (requestId, responseCode, payload) => cdp.send('Fetch.fulfillRequest', {
+    requestId, responseCode,
+    responseHeaders: [{ name: 'Content-Type', value: 'application/json' }],
+    body: Buffer.from(JSON.stringify(payload)).toString('base64'),
+  });
+  const intercept = async ({ request, requestId }) => {
     const allowed = request.url.startsWith(appOrigin + '/') || request.url.startsWith('data:');
-    void (allowed ? cdp.send('Fetch.continueRequest', { requestId })
-      : cdp.send('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' })).catch(() => {});
+    if (!allowed) return cdp.send('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' });
+    const { pathname } = new URL(request.url);
+    if (request.method === 'POST' && pathname === '/api/v1/agent/messages') {
+      const body = JSON.parse(request.postData);
+      const accepted = makeRun(body);
+      messagePosts.push({ body, accepted });
+      return fulfillJson(requestId, 202, { success: true, data: accepted });
+    }
+    const match = /^\/api\/v1\/agent\/runs\/([^/]+)(\/events)?$/.exec(pathname);
+    if (request.method === 'GET' && match) {
+      const [, runId, eventsPath] = match;
+      if (!eventsPath) runReads.push(runId);
+      const run = runs.get(runId);
+      if (!run) return fulfillJson(requestId, 404, { success: false });
+      const data = eventsPath ? { runId, runStatus: run.status, lastEventSequence: run.lastEventSequence,
+        events: [], hasMore: false } : run;
+      return fulfillJson(requestId, 200, { success: true, data });
+    }
+    return cdp.send('Fetch.continueRequest', { requestId });
+  };
+  cdp.on('Fetch.requestPaused', (event) => {
+    void intercept(event).catch((error) => { if (!cdp.closed) fixtureError = error; });
   });
   const tabs = 'Array.from(document.querySelectorAll("[role=tab]"))';
   const infoTab = tabs + '.find(el => el.textContent.trim() === "INSPECTORS & INFO")';
@@ -51,6 +104,9 @@ try {
   const query = (selector) => 'document.querySelector(' + JSON.stringify(selector) + ')';
   const agent = query('[data-testid="agent-panel"]');
   const textArea = query('[data-testid="agent-panel"] textarea');
+  const sendButton = query('[data-testid="agent-panel"] button[type="submit"]');
+  const completedRun = query('[data-testid="agent-panel"] [data-testid="agent-run"][data-phase="completed"]');
+  const activeRun = query('[data-testid="agent-panel"] [data-testid="agent-run"]');
   const log = query('[data-testid="agent-panel"] [role="log"]');
   const outline = query('[data-testid="ide-outline"]');
   const visible = (expression) => 'Boolean((' + expression + ')?.checkVisibility({ visibilityProperty: true }))';
@@ -59,6 +115,7 @@ try {
   const waitFor = async (expression, label) => {
     const deadline = Date.now() + 30000;
     while (Date.now() < deadline) {
+      if (fixtureError) throw fixtureError;
       if (await cdp.evaluate(expression)) return;
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
@@ -79,15 +136,51 @@ try {
   const dimensions = (width, height, mobile) => cdp.send('Emulation.setDeviceMetricsOverride',
     { width, height, deviceScaleFactor: 1, mobile });
   const navigate = (route) => cdp.send('Page.navigate', { url: appOrigin + route }, 30000);
+  const chatIncludes = (question) => `Boolean((${log})?.textContent.includes(${JSON.stringify(question)}))`;
+  const assertEmptyChat = async (message) => {
+    await waitFor(visible(textArea), 'The article chat composer is available');
+    assert.equal(await cdp.evaluate(`!(${activeRun}) && (${textArea}).value === ''`), true, message);
+  };
+  const sendQuestion = async (question, expectedArticleId, expectedConversationId) => {
+    const postsBefore = messagePosts.length;
+    const draft = await cdp.evaluate(`(${textArea}).value`);
+    if (draft !== question) {
+      assert.equal(draft, '', 'A new question is typed into an empty composer');
+      await click(textArea, 'Focus the article chat composer');
+      await cdp.send('Input.insertText', { text: question });
+    }
+    await waitFor(`(${sendButton})?.disabled === false`, 'The article question is ready to send');
+    await click(sendButton, 'Send the article question');
+    await waitFor(`(${completedRun})?.textContent.includes(${JSON.stringify(question)}) && (${textArea})?.value === ''`,
+      'Synthetic response completes and the composer is cleared');
+    assert.equal(messagePosts.length, postsBefore + 1, 'Exactly one question was sent');
+    const { body, accepted } = messagePosts[postsBefore];
+    assert.equal(body.question, question);
+    assert.equal(body.articleId, expectedArticleId, 'The request uses the current article context');
+    assert.equal(body.conversationId, expectedConversationId, 'The request uses the expected conversation');
+    return accepted;
+  };
+  const closeMobileDrawer = async () => {
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+    await waitFor('!' + visible(agentTab), 'Escape closes mobile drawer');
+  };
 
   await dimensions(1366, 900, false);
+  const { identifier: legacyScript } = await cdp.send('Page.addScriptToEvaluateOnNewDocument', {
+    source: legacyRuns.map(([key, id]) => `localStorage.setItem(${JSON.stringify(key)}, ${JSON.stringify(id)});`).join('\n'),
+  });
   await navigate('/posts/ide-outline-demo');
   await waitFor(selected(infoTab) + ' && ' + visible(outline), 'Desktop shows selected Inspector and article outline');
+  await cdp.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: legacyScript });
   assert.equal(await cdp.evaluate(visible(agent)), false, 'Agent must start hidden');
   assert.equal(await cdp.evaluate('document.querySelector("article [data-testid=agent-panel]") === null'), true,
     'Agent must be outside the article');
   await click(agentTab, 'Visible desktop Agent tab');
   await waitFor(selected(agentTab) + ' && ' + visible(textArea), 'Desktop Agent selected with composer');
+  await assertEmptyChat('Previously stored article runs must not restore');
+  assert.equal(await cdp.evaluate(`${JSON.stringify(legacyRuns.map(([key]) => key))}
+    .every(key => localStorage.getItem(key) === null)`), true, 'Obsolete article storage is cleared');
   assert.equal(await cdp.evaluate(visible(outline)), false, 'Outline content removed from the selected tab');
   assert.equal(await cdp.evaluate('Boolean((' + agent + ')?.closest("[role=tabpanel]"))'), true,
     'Right sidebar chat belongs to its selected tab panel');
@@ -112,7 +205,22 @@ try {
     return clientHeight > 0 && scrollTop > 0 && scrollHeight - scrollTop - clientHeight < 2;
   })()`, 'Agent follows new content received while hidden');
   await cdp.evaluate(`${query('[data-testid="hidden-agent-update"]')}.remove()`);
-  console.log('Desktop sidebar tabs, outline, chat draft and hidden update scroll verified.');
+  const firstRun = await sendQuestion('Unsent draft remains', articleId, undefined);
+
+  await click(infoTab, 'Leave the desktop Agent tab after the question');
+  await click(agentTab, 'Return to the desktop conversation');
+  assert.equal(await cdp.evaluate(chatIncludes('Unsent draft remains')), true, 'Existing turns survive desktop tab switches');
+  await sendQuestion('Follow-up after switching desktop tabs', articleId, firstRun.conversationId);
+
+  await cdp.send('Page.reload', { ignoreCache: true });
+  await waitFor(selected(infoTab) + ' && ' + visible(outline), 'Reload restores the default Inspector tab');
+  await click(agentTab, 'Open the desktop Agent tab after the reload');
+  await assertEmptyChat('A full page reload starts an empty article chat');
+  const refreshedRun = await sendQuestion('First question after reloading', articleId, undefined);
+  assert.notEqual(refreshedRun.conversationId, firstRun.conversationId);
+  assert.equal(await cdp.evaluate(`localStorage.getItem('agent-run:v2:article:${articleId}:auto')`), null,
+    'New article runs are not stored across document loads');
+  console.log('Desktop sidebar, legacy storage cleanup, conversation retention and reload isolation verified.');
 
   await click(query('a[href="/posts/docker-tips"]'), 'Open the second fixture article from the explorer');
   await waitFor('document.querySelector("h1")?.textContent?.includes("Docker İpuçları")',
@@ -122,7 +230,7 @@ try {
   const ask = 'Array.from(document.querySelectorAll("button")).find(el => el.textContent.trim() === "Bu yazıya sor")';
   await click(ask, 'New article’s mobile ask button');
   await waitFor(selected(agentTab) + ' && ' + visible(textArea), 'CTA opens mobile Agent tab');
-  assert.equal(await cdp.evaluate('(' + textArea + ').value'), '', 'Draft must be scoped to its article');
+  await assertEmptyChat('Navigating to another article starts an empty chat');
   await click(textArea, 'Mobile composer');
   await cdp.send('Input.insertText', { text: 'Mobile draft' });
   await waitFor('(' + textArea + ')?.value === "Mobile draft"', 'Mobile draft typed');
@@ -130,14 +238,27 @@ try {
   await waitFor(selected(infoTab) + ' && ' + visible(outline), 'Mobile outline available');
   await click(agentTab, 'Mobile Agent tab');
   await waitFor(selected(agentTab) + ' && (' + textArea + ')?.value === "Mobile draft"', 'Mobile draft kept between tabs');
-  await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
-  await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
-  await waitFor('!' + visible(agentTab), 'Escape closes mobile drawer');
+  await closeMobileDrawer();
   await click(ask, 'Mobile CTA reopens sidebar');
   await waitFor(selected(agentTab) + ' && (' + textArea + ')?.value === "Mobile draft"', 'Mobile draft kept after closing');
   assert.equal(await cdp.evaluate('document.querySelectorAll("[data-testid=agent-panel]").length'), 1,
     'Only one chat instance is mounted');
-  console.log('Mobile drawer and article-scoped draft verified.');
+  const mobileRun = await sendQuestion('Mobile draft', otherArticleId, undefined);
+  assert.notEqual(mobileRun.conversationId, refreshedRun.conversationId);
+  await closeMobileDrawer();
+  await click(ask, 'Reopen the mobile drawer after a completed response');
+  await waitFor(selected(agentTab) + ' && ' + chatIncludes('Mobile draft'), 'Existing turns survive mobile drawer dismissal');
+  await sendQuestion('Follow-up after reopening the drawer', otherArticleId, mobileRun.conversationId);
+
+  await dimensions(1366, 900, false);
+  await waitFor('!document.querySelector("dialog:modal")', 'Mobile dialog closes at desktop width');
+  await click(query('a[href="/posts/ide-outline-demo"]'), 'Return to the initial fixture article');
+  await waitFor(selected(infoTab) + ' && ' + visible(outline), 'Returning to an article selects Inspector');
+  await click(agentTab, 'Open the returned article’s Agent tab');
+  await assertEmptyChat('Returning to an article starts a new chat');
+  await sendQuestion('First question after returning', articleId, undefined);
+  assert.equal(legacyRuns.some(([, id]) => runReads.includes(id)), false, 'Legacy runs are never fetched');
+  console.log('Mobile drawer conversation retention and article-navigation isolation verified.');
 
   const excludedProfileData = /about-fixture-excluded-|a9b8c7d6e5f4|Profil sürümü r94177/i;
   const aboutSourceResponse = await fetch(`${appOrigin}/about`, { redirect: 'error' });

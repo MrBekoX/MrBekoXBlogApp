@@ -81,11 +81,11 @@ const status = (state: 'Accepted' | 'Completed'): AgentRunStatus => ({
 });
 const terminal: AgentRunEvent = { eventSequence: 2, messageId: 'm', messageType: 'agent.run.completed',
   occurredAt: '2026-10-24T00:00:01Z' };
-const options: UseAgentSessionOptions = {
+const options = {
   storageKey: 'test-scope', topic: 'auto', lang: 'en', streamLiveAnswer: true,
   validateRestoredRun: () => true,
   buildRequest: (input) => buildAgentRequest({ ...input, topic: 'auto', language: 'en', modePreference: input.modePreference ?? 'auto' }),
-};
+} satisfies UseAgentSessionOptions;
 function deferred<T>() {
   let resolve!: (value: T) => void;
   const promise = new Promise<T>((done) => { resolve = done; });

@@ -17,7 +17,7 @@
  * - İptal: POST cancel → "iptal isteniyor" (terminal DEĞİL) → terminal cancelled
  *   replay'den beklenir; faz birleştirme geç olayla geri dönüşü engeller.
  * - needs_input (B9): "Devam et" → beklenen input sürümüyle resume.
- * - Geri yükleme: run kimliği konu/kapsam başına ayrı anahtarda (storage.ts);
+ * - Kalıcı oturumlarda run kimliği ayrı bir anahtarda (storage.ts);
  *   GET ile backend'den doğrulanmadan (konu + makale kapsamı) HİÇBİR şey
  *   gösterilmez; 403/404 kalıcı erişilemezlikte kayıt temizlenir ve kullanıcı
  *   bilgilendirilir; geçici ağ hatasında sınırlı yeniden deneme.
@@ -65,7 +65,6 @@ import {
   getBrowserStorage,
   readStoredRunId,
   writeStoredRunId,
-  type StorageLike,
 } from '@/lib/agent/storage';
 
 /** Yoklama fallback aralığı (yalnız SignalR hiç kurulamadığında / tükendiğinde). */
@@ -102,16 +101,14 @@ export interface AgentSubmitRequest {
 }
 
 export interface UseAgentSessionOptions {
-  /** Son run kimliğinin saklandığı anahtar (konu/kapsam başına ayrı). */
-  storageKey: string;
+  /** Son run kimliğini sayfa yenilemeleri arasında saklamak için kullanılan anahtar. */
+  storageKey?: string;
   topic: AgentConversationTopic;
   lang: AgentLang;
   /** Gönderim planı (uç nokta + gövde); konu kurallarını uygular (lib/agent/topic). */
   buildRequest: (request: AgentSubmitRequest) => AgentRequestPlan;
   /** Geri yüklenen run panelin konusu/kapsamıyla eşleşiyor mu? (backend GET'ten) */
   validateRestoredRun: (status: AgentRunStatus, storedRunId: string) => boolean;
-  /** Okumadan önce tek seferlik depolama hazırlığı (ör. eski anahtar geçişi). */
-  prepareStorage?: (storage: StorageLike) => void;
   /** generation_delta canlı metni gösterilsin mi? (who_am_i: false) */
   streamLiveAnswer: boolean;
 }
@@ -133,7 +130,6 @@ export function useAgentSession(options: UseAgentSessionOptions) {
     lang,
     buildRequest,
     validateRestoredRun,
-    prepareStorage,
     streamLiveAnswer,
   } = options;
   const t = agentTexts[lang];
@@ -280,8 +276,10 @@ export function useAgentSession(options: UseAgentSessionOptions) {
           setProvisionalRunId(null);
           currentRunIdRef.current = null;
           epochRef.current += 1;
-          const storage = getBrowserStorage();
-          if (storage) clearStoredRunId(storage, storageKey, runId);
+          if (storageKey) {
+            const storage = getBrowserStorage();
+            if (storage) clearStoredRunId(storage, storageKey, runId);
+          }
           setTurns((previous) => previous.filter((turn) => turn.runId !== runId));
           setSteps([]);
           setConversationId(undefined);
@@ -415,11 +413,6 @@ export function useAgentSession(options: UseAgentSessionOptions) {
   const restoreFromStorage = useEffectEvent(async (key: string, signal: { cancelled: boolean }) => {
     const storage = getBrowserStorage();
     if (!storage) return;
-    try {
-      prepareStorage?.(storage);
-    } catch {
-      // geçiş en iyi çabadır; okuma sürer
-    }
     const runId = readStoredRunId(storage, key);
     if (!runId) return;
 
@@ -490,7 +483,7 @@ export function useAgentSession(options: UseAgentSessionOptions) {
   useEffect(() => {
     const signal = { cancelled: false };
     const submissionIdentity = submissionIdentityRef.current;
-    void restoreFromStorage(storageKey, signal);
+    if (storageKey) void restoreFromStorage(storageKey, signal);
     return () => {
       signal.cancelled = true;
       epochRef.current += 1;
@@ -570,8 +563,10 @@ export function useAgentSession(options: UseAgentSessionOptions) {
       setSteps([]);
       setStepsOpen(true);
       setConversationId(accepted.conversationId);
-      const storage = getBrowserStorage();
-      if (storage) writeStoredRunId(storage, storageKey, accepted.runId);
+      if (storageKey) {
+        const storage = getBrowserStorage();
+        if (storage) writeStoredRunId(storage, storageKey, accepted.runId);
+      }
       setTurns((prev) => [
         ...prev,
         { runId: accepted.runId, question: questionText, isResearch, modePreference: preference, phase: 'accepted', status: null },

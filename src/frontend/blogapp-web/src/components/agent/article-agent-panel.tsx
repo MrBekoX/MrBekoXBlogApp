@@ -6,26 +6,21 @@
  * Props ve yerleşim değişmedi (posts/[slug]/page.tsx aynen kullanır). Ek olarak:
  * - "Konu" seçici (Otomatik / Who am I · configured author) "Çalışma tercihi"
  *   seçicisinden AYRIDIR. Konu değişimi yeni sohbet bağlamıdır: sohbet alt ağacı
- *   konu başına yeniden kurulur (yeni conversationId, ayrı depolama anahtarı);
+ *   konu başına yeniden kurulur (yeni conversationId);
  *   seçici bu alt ağacın DIŞINDA olduğundan klavye odağı korunur. Çalışma
  *   sürerken konu değiştirilemez.
  * - who_am_i'de makale bağlamı kutusu ve "Derin araştırma" düğmesi gösterilmez;
  *   istek articleId/selectedText taşımaz.
- * - Depolama: agent-run:v2:article:{articleId}:{topic}; eski agent-run:{articleId}
- *   kaydı bir kez auto anahtarına taşınır. Geri yüklemede run'ın konusu ve
- *   makalesi backend GET'ten doğrulanır.
+ * - Oturum makale açıkken bellekte kalır. Önceki sürümlerin bu makaleye ait
+ *   çalışma kimlikleri açılışta tarayıcı depolamasından temizlenir.
  */
 
-import { useCallback, useId, useMemo, useState } from 'react';
+import { useEffect, useId, useMemo, useState } from 'react';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Label } from '@/components/ui/label';
 import { agentTexts, agentTopicTexts } from '@/lib/agent-i18n';
 import { normalizeTopic } from '@/lib/agent/topic';
-import {
-  articleRunStorageKey,
-  migrateLegacyArticleRun,
-  type StorageLike,
-} from '@/lib/agent/storage';
+import { clearObsoleteArticleRuns, getBrowserStorage } from '@/lib/agent/storage';
 import type { RestoreScope } from '@/lib/agent/session-model';
 import { useAgentLang } from '@/hooks/use-agent-lang';
 import type { AgentConversationTopic } from '@/types/agent';
@@ -50,15 +45,13 @@ export function ArticleAgentPanel({ articleId, articleSlug, layout }: ArticleAge
   const [topicNotice, setTopicNotice] = useState('');
 
   const topicTexts = agentTopicTexts(lang, topic);
-  const storageKey = articleRunStorageKey(articleId, topic);
   const restoreScope = useMemo<RestoreScope>(() => ({ topic, articleId }), [topic, articleId]);
   const article = useMemo(() => ({ articleId, articleSlug }), [articleId, articleSlug]);
-  const prepareStorage = useCallback(
-    (storage: StorageLike) => {
-      migrateLegacyArticleRun(storage, articleId);
-    },
-    [articleId],
-  );
+
+  useEffect(() => {
+    const storage = getBrowserStorage();
+    if (storage) clearObsoleteArticleRuns(storage, articleId);
+  }, [articleId]);
 
   const changeTopic = (value: string) => {
     const next = normalizeTopic(value);
@@ -109,10 +102,8 @@ export function ArticleAgentPanel({ articleId, articleSlug, layout }: ArticleAge
           key={`${articleId}:${topic}`}
           lang={lang}
           topic={topic}
-          storageKey={storageKey}
           restoreScope={restoreScope}
           article={article}
-          prepareStorage={prepareStorage}
           onRunActiveChange={setRunActive}
           layout={layout}
         />

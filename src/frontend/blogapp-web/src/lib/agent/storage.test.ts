@@ -1,10 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
-  articleRunStorageKey,
+  clearObsoleteArticleRuns,
   clearStoredRunId,
   isValidRunId,
-  legacyArticleRunStorageKey,
-  migrateLegacyArticleRun,
   profileRunStorageKey,
   readStoredRunId,
   writeStoredRunId,
@@ -28,79 +26,43 @@ const ARTICLE = '1aaaaaaa-0000-4000-8000-000000000001';
 const RUN_A = '11111111-1111-4111-8111-111111111111';
 const RUN_B = '22222222-2222-4222-8222-222222222222';
 
-describe('storage keys', () => {
-  it('makale anahtarı konu başına ayrıdır', () => {
-    expect(articleRunStorageKey(ARTICLE, 'auto')).toBe(`agent-run:v2:article:${ARTICLE}:auto`);
-    expect(articleRunStorageKey(ARTICLE, 'who_am_i')).toBe(`agent-run:v2:article:${ARTICLE}:who_am_i`);
-    expect(articleRunStorageKey(ARTICLE, 'auto')).not.toBe(articleRunStorageKey(ARTICLE, 'who_am_i'));
-  });
-
-  it('profil anahtarı makale anahtarından ayrıdır', () => {
+describe('profile storage key', () => {
+  it('profil kapsamını doğrular', () => {
     expect(profileRunStorageKey('sample-author')).toBe('agent-run:v2:profile:sample-author:who_am_i');
-  });
-
-  it('articleId undefined/boş/sahte ayraçlı ise anahtar ÜRETİLMEZ', () => {
-    expect(() => articleRunStorageKey(undefined as unknown as string, 'auto')).toThrow();
-    expect(() => articleRunStorageKey('', 'auto')).toThrow();
-    expect(() => articleRunStorageKey('a:b', 'auto')).toThrow();
-    expect(() => articleRunStorageKey('a b', 'auto')).toThrow();
     expect(() => profileRunStorageKey('')).toThrow();
-  });
-
-  it('eski anahtar biçimi korunur (yalnız geçiş için)', () => {
-    expect(legacyArticleRunStorageKey(ARTICLE)).toBe(`agent-run:${ARTICLE}`);
+    expect(() => profileRunStorageKey('a:b')).toThrow();
+    expect(() => profileRunStorageKey('a b')).toThrow();
   });
 });
 
-describe('migrateLegacyArticleRun', () => {
-  it('eski kaydı auto anahtarına taşır ve eski anahtarı siler (tek seferlik)', () => {
+describe('clearObsoleteArticleRuns', () => {
+  it('yalnız açılan makalenin eski çalışma kimliklerini siler', () => {
     const storage = new MemoryStorage();
-    storage.setItem(`agent-run:${ARTICLE}`, RUN_A);
+    const legacy = `agent-run:${ARTICLE}`;
+    const auto = `agent-run:v2:article:${ARTICLE}:auto`;
+    const whoAmI = `agent-run:v2:article:${ARTICLE}:who_am_i`;
+    const otherArticle = 'agent-run:v2:article:other-article:auto';
+    const profile = profileRunStorageKey('sample-author');
 
-    expect(migrateLegacyArticleRun(storage, ARTICLE)).toBe(RUN_A);
-    expect(storage.getItem(`agent-run:v2:article:${ARTICLE}:auto`)).toBe(RUN_A);
-    expect(storage.getItem(`agent-run:${ARTICLE}`)).toBeNull();
-    // who_am_i anahtarına ASLA taşınmaz
-    expect(storage.getItem(`agent-run:v2:article:${ARTICLE}:who_am_i`)).toBeNull();
+    storage.setItem(legacy, RUN_A);
+    storage.setItem(auto, RUN_B);
+    storage.setItem(whoAmI, 'bad/value');
+    storage.setItem(otherArticle, RUN_A);
+    storage.setItem(profile, RUN_B);
 
-    // ikinci çağrı no-op
-    expect(migrateLegacyArticleRun(storage, ARTICLE)).toBeNull();
-    expect(storage.getItem(`agent-run:v2:article:${ARTICLE}:auto`)).toBe(RUN_A);
+    clearObsoleteArticleRuns(storage, ARTICLE);
+    clearObsoleteArticleRuns(storage, ARTICLE);
+
+    expect(storage.map).toEqual(new Map([
+      [otherArticle, RUN_A],
+      [profile, RUN_B],
+    ]));
   });
 
-  it('yeni anahtar doluysa eski değer daha yeni kaydı ezmez ama yine silinir', () => {
+  it('tarayıcı depolamayı engellediğinde hata vermez', () => {
     const storage = new MemoryStorage();
-    storage.setItem(`agent-run:${ARTICLE}`, RUN_A);
-    storage.setItem(`agent-run:v2:article:${ARTICLE}:auto`, RUN_B);
-
-    expect(migrateLegacyArticleRun(storage, ARTICLE)).toBeNull();
-    expect(storage.getItem(`agent-run:v2:article:${ARTICLE}:auto`)).toBe(RUN_B);
-    expect(storage.getItem(`agent-run:${ARTICLE}`)).toBeNull();
-  });
-
-  it('biçim dışı eski değer taşınmaz, silinir', () => {
-    const storage = new MemoryStorage();
-    storage.setItem(`agent-run:${ARTICLE}`, '../../posts');
-    expect(migrateLegacyArticleRun(storage, ARTICLE)).toBeNull();
-    expect(storage.map.size).toBe(0);
-  });
-
-  it('başka makalenin eski kaydına dokunmaz', () => {
-    const storage = new MemoryStorage();
-    storage.setItem('agent-run:other-article', RUN_A);
-    expect(migrateLegacyArticleRun(storage, ARTICLE)).toBeNull();
-    expect(storage.getItem('agent-run:other-article')).toBe(RUN_A);
-  });
-
-  it('depolama hata verirse güvenle null döner', () => {
-    const broken: StorageLike = {
-      getItem: () => {
-        throw new Error('SecurityError');
-      },
-      setItem: () => undefined,
-      removeItem: () => undefined,
-    };
-    expect(migrateLegacyArticleRun(broken, ARTICLE)).toBeNull();
+    storage.removeItem = () => { throw new Error('SecurityError'); };
+    expect(() => clearObsoleteArticleRuns(storage, ARTICLE)).not.toThrow();
   });
 });
 
@@ -121,7 +83,7 @@ describe('read/write/clear', () => {
 
   it('clear yalnız beklenen run hâlâ kayıtlıysa siler (yarış güvenli)', () => {
     const storage = new MemoryStorage();
-    const key = articleRunStorageKey(ARTICLE, 'auto');
+    const key = profileRunStorageKey('sample-author');
     storage.setItem(key, RUN_B);
     clearStoredRunId(storage, key, RUN_A); // eski run'ın temizliği yeni kaydı silmez
     expect(storage.getItem(key)).toBe(RUN_B);

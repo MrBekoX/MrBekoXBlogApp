@@ -55,7 +55,6 @@ import {
   validateRestoredRun,
   type RestoreScope,
 } from '@/lib/agent/session-model';
-import type { StorageLike } from '@/lib/agent/storage';
 import { useAgentSession, type AgentSubmitRequest, type AgentTurn } from '@/hooks/use-agent-session';
 import { useAuthStore } from '@/stores/auth-store';
 import type {
@@ -70,14 +69,12 @@ import { AgentStepsPanel } from './agent-steps';
 export interface AgentChatPanelProps {
   lang: AgentLang;
   topic: AgentConversationTopic;
-  /** Son run kimliğinin saklandığı anahtar (lib/agent/storage). */
-  storageKey: string;
-  /** Geri yüklemede backend run'ının eşleşmesi gereken konu/kapsam. */
+  /** Son run kimliğini sayfa yenilemeleri arasında saklamak için kullanılan anahtar. */
+  storageKey?: string;
+  /** Backend run'ının eşleşmesi gereken konu/kapsam. */
   restoreScope: RestoreScope;
   /** Makale bağlamı (yalnız auto konusunda kullanılır; kaynak kartı slug'ı). */
   article?: { articleId: string; articleSlug: string };
-  /** Okumadan önce tek seferlik depolama hazırlığı (eski anahtar geçişi). */
-  prepareStorage?: (storage: StorageLike) => void;
   /** Çalışma etkinliği değişince üst bileşene bildirilir (konu kilidi). */
   onRunActiveChange?: (active: boolean) => void;
   layout?: 'sidebar';
@@ -96,7 +93,6 @@ function AgentChatSession({
   storageKey,
   restoreScope,
   article,
-  prepareStorage,
   onRunActiveChange,
   layout,
 }: AgentChatPanelProps) {
@@ -147,7 +143,6 @@ function AgentChatSession({
     lang,
     buildRequest,
     validateRestoredRun: validateRestore,
-    prepareStorage,
     streamLiveAnswer,
   });
   const {
@@ -407,7 +402,7 @@ function AgentChatSession({
                   )}
 
                   {isLatest && !activeIsProvisional && !finalVerificationUnavailable && isTerminalPhase(turn.phase) && (
-                    <FeedbackRow key={turn.runId} runId={turn.runId} lang={lang} />
+                    <FeedbackRow key={turn.runId} runId={turn.runId} lang={lang} persistReceipt={Boolean(storageKey)} />
                   )}
                 </AssistantBubble>
               </div>
@@ -756,9 +751,9 @@ function newFeedbackKey(runId: string, rating: number): string {
 
 /** Terminal sonuç sonrası idempotent geri bildirim satırı (1-5 puan).
  * Yalnız istemcide (terminal tur varken) render edilir; run başına key'lenir. */
-function FeedbackRow({ runId, lang }: { runId: string; lang: AgentLang }) {
+function FeedbackRow({ runId, lang, persistReceipt }: { runId: string; lang: AgentLang; persistReceipt: boolean }) {
   const t = agentTexts[lang];
-  const [sent, setSent] = useState(() => readFeedbackSent(runId));
+  const [sent, setSent] = useState(() => persistReceipt && readFeedbackSent(runId));
   const [busy, setBusy] = useState(false);
 
   const rate = async (rating: number) => {
@@ -766,10 +761,12 @@ function FeedbackRow({ runId, lang }: { runId: string; lang: AgentLang }) {
     try {
       const key = newFeedbackKey(runId, rating);
       await agentApi.sendFeedback(runId, rating, key);
-      try {
-        window.localStorage.setItem(`agent-feedback:${runId}`, '1');
-      } catch {
-        // kalıcılık yalnız kolaylıktır
+      if (persistReceipt) {
+        try {
+          window.localStorage.setItem(`agent-feedback:${runId}`, '1');
+        } catch {
+          // kalıcılık yalnız kolaylıktır
+        }
       }
       setSent(true);
     } catch {

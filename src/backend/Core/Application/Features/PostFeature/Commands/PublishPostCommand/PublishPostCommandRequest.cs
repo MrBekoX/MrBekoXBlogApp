@@ -18,4 +18,9 @@ public class UnpublishPostCommandRequest : IRequest<Result<Unit>>, IIdempotentCo
     public string IdempotencyEndpointName => "posts.unpublish";
 }
 
-
+public class ArchivePostCommandRequest : IRequest<Result<Unit>>, IIdempotentCommand
+{
+    public Guid Id { get; set; }
+    public string OperationId { get; set; } = string.Empty;
+    public string IdempotencyEndpointName => "posts.archive";
+}

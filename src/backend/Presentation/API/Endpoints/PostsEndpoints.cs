@@ -9,6 +9,7 @@ using BlogApp.Core.Application.Features.PostFeature.Commands.PublishPostCommand;
 using BlogApp.Core.Application.Features.PostFeature.Commands.SaveDraftCommand;
 using BlogApp.Core.Application.Features.PostFeature.Commands.UpdatePostCommand;
 using BlogApp.Core.Application.Features.PostFeature.DTOs;
+using BlogApp.Core.Application.Features.PostFeature.Queries.GetMyPostStatsQuery;
 using BlogApp.Core.Application.Features.PostFeature.Queries.GetMyPostsQuery;
 using BlogApp.Core.Application.Features.PostFeature.Queries.GetPostByIdQuery;
 using BlogApp.Core.Application.Features.PostFeature.Queries.GetPostBySlugQuery;
@@ -141,12 +142,14 @@ public static class PostsEndpoints
         group.MapGet("/my", async (
             int? page,
             int? pageSize,
+            string? searchTerm,
+            PostStatus? status,
             HttpContext context,
             IMediator mediator,
             CancellationToken cancellationToken) =>
         {
-            var userIdClaim = context.User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
-            if (string.IsNullOrEmpty(userIdClaim) || !Guid.TryParse(userIdClaim, out var userId))
+            context.Response.Headers.CacheControl = "private, no-store";
+            if (!Guid.TryParse(context.User.FindFirstValue(ClaimTypes.NameIdentifier), out var userId))
             {
                 return Results.Json(
                     ApiResponse<PaginatedList<PostListQueryDto>>.FailureResult("User not authenticated or invalid user ID"),
@@ -156,8 +159,10 @@ public static class PostsEndpoints
             var response = await mediator.Send(new GetMyPostsQueryRequest
             {
                 UserId = userId,
-                PageNumber = page is null or 0 ? 1 : page.Value,
-                PageSize = Math.Min(pageSize is null or 0 ? 10 : pageSize.Value, 100)
+                PageNumber = page ?? 1,
+                PageSize = pageSize ?? 10,
+                SearchTerm = searchTerm,
+                Status = status
             }, cancellationToken);
 
             return response.ToHttpResult(
@@ -167,6 +172,27 @@ public static class PostsEndpoints
         .WithDescription("Get current user's posts")
         .RequireAuthorization()
         .Produces<ApiResponse<PaginatedList<PostListQueryDto>>>(200);
+
+        group.MapGet("/my/stats", async (
+            HttpContext context,
+            IMediator mediator,
+            CancellationToken cancellationToken) =>
+        {
+            context.Response.Headers.CacheControl = "private, no-store";
+            if (!Guid.TryParse(context.User.FindFirstValue(ClaimTypes.NameIdentifier), out var userId))
+            {
+                return Results.Json(
+                    ApiResponse<PostStats>.FailureResult("User not authenticated or invalid user ID"),
+                    statusCode: StatusCodes.Status401Unauthorized);
+            }
+
+            var response = await mediator.Send(new GetMyPostStatsQueryRequest(userId), cancellationToken);
+            return response.ToHttpResult();
+        })
+        .WithName("GetMyPostStats")
+        .WithDescription("Get totals across all current user's posts")
+        .RequireAuthorization()
+        .Produces<ApiResponse<PostStats>>(200);
 
         group.MapGet("/{id:guid}", async (
             Guid id,
@@ -348,7 +374,7 @@ public static class PostsEndpoints
             HttpContext httpContext,
             CancellationToken cancellationToken) =>
         {
-            var response = await mediator.Send(new UnpublishPostCommandRequest
+            var response = await mediator.Send(new ArchivePostCommandRequest
             {
                 Id = id,
                 OperationId = httpContext.Request.Headers["Idempotency-Key"].FirstOrDefault() ?? string.Empty
@@ -415,6 +441,7 @@ public static class PostsEndpoints
         .Produces<ApiResponse<Guid>>(200)
         .Produces(400);
 
+        group.MapPostEditorDraftEndpoints();
         return app;
     }
 }

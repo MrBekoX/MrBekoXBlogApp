@@ -36,8 +36,10 @@ public class ChangePasswordCommandHandler(
             return Result<Unit>.Failure(Error.Unauthorized("Current password is incorrect."));
         }
 
-        user.PasswordHash = BCrypt.Net.BCrypt.HashPassword(dto.NewPassword, workFactor: 12);
-        await unitOfWork.UsersWrite.UpdateAsync(user, cancellationToken);
+        var newHash = BCrypt.Net.BCrypt.HashPassword(dto.NewPassword, workFactor: 12);
+        if (!await unitOfWork.UsersWrite.UpdatePasswordAsync(user.Id, user.PasswordHash, newHash,
+                resetLockout: false, cancellationToken))
+            return Result<Unit>.Failure(Error.Conflict("Account credentials changed. Try again."));
 
         // Revoke all refresh tokens (force re-login on all devices)
         await unitOfWork.RefreshTokensWrite.RevokeAllUserTokensAsync(user.Id, cancellationToken);

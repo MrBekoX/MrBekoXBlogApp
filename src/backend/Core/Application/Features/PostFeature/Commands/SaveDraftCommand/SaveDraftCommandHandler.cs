@@ -58,16 +58,19 @@ public class SaveDraftCommandHandler(
 
             post = existingPost;
 
-            // B8: taslak kaydetme çoğunlukla olay üretmez (taslak taşınmaz); ANCAK kayıt
-            // yayımlanmış bir makaleye dokunuyorsa içerik gerçekten değişmiş olabilir.
-            contentBefore = contentEvents.Observe(post);
-
             // Sadece kendi yazısını veya Admin/Editor güncelleyebilir
             var user = await unitOfWork.UsersRead.GetByIdAsync(userId.Value, cancellationToken);
             if (post.AuthorId != userId && user?.Role != UserRole.Admin && user?.Role != UserRole.Editor)
             {
                 return Result<Guid>.Failure(Error.Forbidden(PostBusinessRuleMessages.UnauthorizedToEditPost));
             }
+
+            if (post.Status != PostStatus.Draft)
+            {
+                return Result<Guid>.Failure(Error.Conflict("Düzenleme taslağı ayrı kaydedilmelidir."));
+            }
+
+            contentBefore = contentEvents.Observe(post);
 
             post.Title = htmlSanitizer.Sanitize(dto.Title) ?? string.Empty;
             // Content is raw markdown — skip HTML sanitization to preserve code blocks

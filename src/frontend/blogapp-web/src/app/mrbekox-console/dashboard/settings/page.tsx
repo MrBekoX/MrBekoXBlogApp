@@ -1,28 +1,16 @@
 'use client';
 
-import { useState } from 'react';
 import { useAuthStore } from '@/stores/auth-store';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
-import { Textarea } from '@/components/ui/textarea';
 import { Separator } from '@/components/ui/separator';
-import { toast } from 'sonner';
-import { User, Shield, Bell, Palette } from 'lucide-react';
+import { AccountProfileForm } from '@/components/admin/account-profile-form';
+import { Shield, Bell, Palette } from 'lucide-react';
 
 export default function SettingsPage() {
-  const { user } = useAuthStore();
-  const [profileData, setProfileData] = useState({
-    firstName: user?.fullName?.split(' ')[0] || '',
-    lastName: user?.fullName?.split(' ').slice(1).join(' ') || '',
-    email: user?.email || '',
-    bio: '',
-  });
-
-  const handleProfileUpdate = () => {
-    toast.success('Profil ayarları kaydedildi');
-  };
+  const accountId = useAuthStore((state) => state.user?.id);
 
   return (
     <div className="space-y-6">
@@ -32,58 +20,7 @@ export default function SettingsPage() {
       </div>
 
       <div className="grid gap-6">
-        {/* Profil Ayarları */}
-        <Card>
-          <CardHeader>
-            <div className="flex items-center gap-2">
-              <User className="h-5 w-5 text-primary" />
-              <CardTitle>Profil Bilgileri</CardTitle>
-            </div>
-            <CardDescription>
-              Profilinizde görünecek bilgileri düzenleyin
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="space-y-4">
-            <div className="grid gap-4 md:grid-cols-2">
-              <div className="space-y-2">
-                <Label htmlFor="firstName">Ad</Label>
-                <Input
-                  id="firstName"
-                  value={profileData.firstName}
-                  onChange={(e) => setProfileData({ ...profileData, firstName: e.target.value })}
-                />
-              </div>
-              <div className="space-y-2">
-                <Label htmlFor="lastName">Soyad</Label>
-                <Input
-                  id="lastName"
-                  value={profileData.lastName}
-                  onChange={(e) => setProfileData({ ...profileData, lastName: e.target.value })}
-                />
-              </div>
-            </div>
-            <div className="space-y-2">
-              <Label htmlFor="email">E-posta</Label>
-              <Input
-                id="email"
-                type="email"
-                value={profileData.email}
-                onChange={(e) => setProfileData({ ...profileData, email: e.target.value })}
-              />
-            </div>
-            <div className="space-y-2">
-              <Label htmlFor="bio">Biyografi</Label>
-              <Textarea
-                id="bio"
-                value={profileData.bio}
-                onChange={(e) => setProfileData({ ...profileData, bio: e.target.value })}
-                placeholder="Kendinizden kısaca bahsedin..."
-                rows={3}
-              />
-            </div>
-            <Button onClick={handleProfileUpdate}>Kaydet</Button>
-          </CardContent>
-        </Card>
+        {accountId && <AccountProfileForm key={accountId} accountId={accountId} />}
 
         {/* Güvenlik Ayarları */}
         <Card>

@@ -17,6 +17,7 @@ public class AppDbContext : DbContext, IApplicationDbContext
     }
 
     public DbSet<BlogPost> Posts => Set<BlogPost>();
+    public DbSet<PostEditorDraft> PostEditorDrafts => Set<PostEditorDraft>();
     public DbSet<Category> Categories => Set<Category>();
     public DbSet<Tag> Tags => Set<Tag>();
     public DbSet<User> Users => Set<User>();

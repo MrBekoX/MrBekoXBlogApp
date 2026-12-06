@@ -35,10 +35,22 @@ public sealed record AgentObservationsDto
     /// <summary>Geri bildirim özeti (B10 feedback kayıtlarından).</summary>
     public required AgentFeedbackObservationsDto Feedback { get; init; }
 
+    public required AgentContentGapObservationsDto ContentGaps { get; init; }
+
     /// <summary>Python agent şeması iş kayıtları (queue backlog, lease recovery, retry/DLQ
     /// derinlik vekilleri); şema/tablo yoksa null döner (hata değil — B4 öncesi boş ortam).</summary>
     public AgentJobsObservationsDto? Jobs { get; init; }
 }
+
+public sealed record AgentContentGapObservationsDto(
+    bool SampleLimited,
+    IReadOnlyList<AgentArticleContentGapDto> Articles);
+
+public sealed record AgentArticleContentGapDto(
+    Guid ArticleId,
+    string Title,
+    int PartialRuns,
+    int UnresolvedCompletedRuns);
 
 public sealed record AgentAcceptanceObservationsDto
 {

@@ -2,6 +2,7 @@ using System.Security.Claims;
 using BlogApp.Presentation.Api.Helpers;
 using BlogApp.Core.Application.Common.Interfaces.Services;
 using BlogApp.Core.Application.Common.Models;
+using BlogApp.Core.Application.Features.AuthFeature.Commands;
 using BlogApp.Core.Application.Features.AuthFeature.Commands.LoginCommand;
 using BlogApp.Core.Application.Features.AuthFeature.Commands.RefreshTokenCommand;
 using BlogApp.Core.Application.Features.AuthFeature.Commands.AdminResetPasswordCommand;
@@ -9,6 +10,7 @@ using BlogApp.Core.Application.Features.AuthFeature.Commands.ChangePasswordComma
 using BlogApp.Core.Application.Features.AuthFeature.Commands.LogoutCommand;
 using BlogApp.Core.Application.Features.AuthFeature.Commands.RegisterCommand;
 using BlogApp.Core.Application.Features.AuthFeature.DTOs;
+using BlogApp.Core.Application.Features.AuthFeature.Queries;
 using BlogApp.Core.Application.Features.AuthFeature.Queries.GetCurrentUserQuery;
 using BlogApp.Presentation.Api.Filters;
 using MediatR;
@@ -227,6 +229,40 @@ public static class AuthEndpoints
         .RequireAuthorization()
         .Produces<ApiResponse<UserInfoDto>>(200)
         .Produces(401);
+
+        group.MapGet("/me/profile", async (
+            IMediator mediator,
+            ICurrentUserService currentUserService,
+            HttpContext context,
+            CancellationToken cancellationToken) =>
+        {
+            context.Response.Headers.CacheControl = "no-store";
+            if (currentUserService.UserId is not { } userId)
+                return Results.Unauthorized();
+
+            return (await mediator.Send(new GetAccountProfileQuery(userId), cancellationToken)).ToHttpResult();
+        })
+        .RequireAuthorization()
+        .WithName("GetAccountProfile")
+        .Produces<ApiResponse<AccountProfileDto>>(200);
+
+        group.MapPut("/me/profile", async (
+            UpdateAccountProfileDto input,
+            IMediator mediator,
+            ICurrentUserService currentUserService,
+            HttpContext context,
+            CancellationToken cancellationToken) =>
+        {
+            context.Response.Headers.CacheControl = "no-store";
+            if (currentUserService.UserId is not { } userId)
+                return Results.Unauthorized();
+
+            return (await mediator.Send(new UpdateAccountProfileCommand(userId, input), cancellationToken)).ToHttpResult();
+        })
+        .RequireAuthorization()
+        .ValidateAntiforgery()
+        .WithName("UpdateAccountProfile")
+        .Produces<ApiResponse<AccountProfileDto>>(200);
 
         // PUT /api/v1/auth/change-password
         group.MapPut("/change-password", async (

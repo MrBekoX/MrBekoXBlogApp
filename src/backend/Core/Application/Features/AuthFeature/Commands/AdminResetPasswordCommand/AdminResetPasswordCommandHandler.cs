@@ -19,10 +19,10 @@ public class AdminResetPasswordCommandHandler(
             return Result<Unit>.Failure(Error.NotFound(AuthBusinessRuleMessages.UserNotFound));
         }
 
-        user.PasswordHash = BCrypt.Net.BCrypt.HashPassword(dto.NewPassword, workFactor: 12);
-        user.FailedLoginAttempts = 0;
-        user.LockoutEndTime = null;
-        await unitOfWork.UsersWrite.UpdateAsync(user, cancellationToken);
+        var newHash = BCrypt.Net.BCrypt.HashPassword(dto.NewPassword, workFactor: 12);
+        if (!await unitOfWork.UsersWrite.UpdatePasswordAsync(user.Id, user.PasswordHash, newHash,
+                resetLockout: true, cancellationToken))
+            return Result<Unit>.Failure(Error.Conflict("Account credentials changed. Try again."));
 
         // Revoke all refresh tokens
         await unitOfWork.RefreshTokensWrite.RevokeAllUserTokensAsync(user.Id, cancellationToken);

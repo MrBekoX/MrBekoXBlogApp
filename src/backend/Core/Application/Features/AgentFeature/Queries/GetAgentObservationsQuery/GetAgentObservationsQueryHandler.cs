@@ -34,6 +34,7 @@ public sealed class GetAgentObservationsQueryHandler(
     : IRequestHandler<GetAgentObservationsQueryRequest, Result<AgentObservationsDto>>
 {
     private const int SampleLimit = 5000;
+    private const int ArticleGapLimit = 10;
 
     public async Task<Result<AgentObservationsDto>> Handle(GetAgentObservationsQueryRequest request, CancellationToken cancellationToken)
     {
@@ -98,11 +99,18 @@ public sealed class GetAgentObservationsQueryHandler(
         var terminalRuns = await dbContext.AgentRuns.AsNoTracking()
             .Where(r => terminalStatuses.Contains(r.Status)
                         && r.TerminalAt != null && r.TerminalAt >= windowStart)
+            .OrderByDescending(r => r.TerminalAt)
+            .ThenBy(r => r.Id)
             .Select(r => new RunRow(
-                r.Id, r.Status, r.ModePreference, r.SelectedMode,
+                r.Id, r.Status, r.ModePreference, r.SelectedMode, r.ArticleId, r.SourceScope,
                 r.AcceptedAt, r.TerminalAt!.Value, r.ResultJson))
-            .Take(SampleLimit)
+            .Take(SampleLimit + 1)
             .ToListAsync(cancellationToken);
+        var sampleLimited = terminalRuns.Count > SampleLimit;
+        if (sampleLimited)
+        {
+            terminalRuns.RemoveAt(SampleLimit);
+        }
 
         var runSeconds = terminalRuns
             .Select(r => (r.TerminalAt - r.AcceptedAt).TotalSeconds)
@@ -118,8 +126,11 @@ public sealed class GetAgentObservationsQueryHandler(
             .GroupBy(r => r.Status.ToString())
             .ToDictionary(g => g.Key, g => g.Count());
 
-        var completedWithUnresolved = terminalRuns.Count(r =>
-            r.Status == AgentRunStatus.Completed && ContainsUnresolvedQuestions(r.ResultJson));
+        var unresolvedRunIds = terminalRuns
+            .Where(r => r.Status == AgentRunStatus.Completed && ContainsUnresolvedQuestions(r.ResultJson))
+            .Select(r => r.RunId)
+            .ToHashSet();
+        var articleGaps = await ObserveArticleGapsAsync(terminalRuns, unresolvedRunIds, cancellationToken);
 
         // İptal gecikmesi: cancelled run + o run'ın ilk cancel komut kaydı (backend
         // outbox CreatedAt) → terminal zamanı; yalnız pencere içindeki cancelled'lar.
@@ -213,8 +224,9 @@ public sealed class GetAgentObservationsQueryHandler(
                 AverageCancelLatencySeconds = cancelLatencies.Count > 0 ? cancelLatencies.Average() : null,
                 ModeCounts = modeCounts,
                 TerminalCounts = terminalCounts,
-                CompletedWithUnresolvedQuestions = completedWithUnresolved,
+                CompletedWithUnresolvedQuestions = unresolvedRunIds.Count,
             },
+            ContentGaps = new AgentContentGapObservationsDto(sampleLimited, articleGaps),
             Feedback = new AgentFeedbackObservationsDto
             {
                 Total = ratings.Count,
@@ -240,7 +252,45 @@ public sealed class GetAgentObservationsQueryHandler(
 
     private sealed record RunRow(
         Guid RunId, AgentRunStatus Status, string ModePreference, string? SelectedMode,
-        DateTime AcceptedAt, DateTime TerminalAt, string? ResultJson);
+        Guid? ArticleId, string? SourceScope, DateTime AcceptedAt, DateTime TerminalAt, string? ResultJson);
+
+    private async Task<IReadOnlyList<AgentArticleContentGapDto>> ObserveArticleGapsAsync(
+        IReadOnlyList<RunRow> terminalRuns,
+        HashSet<Guid> unresolvedRunIds,
+        CancellationToken cancellationToken)
+    {
+        var gaps = terminalRuns
+            .Where(run => run.ArticleId.HasValue && run.SourceScope is "article" or "article_and_web")
+            .GroupBy(run => run.ArticleId!.Value)
+            .Select(group => new
+            {
+                ArticleId = group.Key,
+                PartialRuns = group.Count(run => run.Status == AgentRunStatus.PartiallyCompleted),
+                UnresolvedCompletedRuns = group.Count(run => unresolvedRunIds.Contains(run.RunId)),
+            })
+            .Where(gap => gap.PartialRuns + gap.UnresolvedCompletedRuns >= 2)
+            .OrderByDescending(gap => gap.PartialRuns + gap.UnresolvedCompletedRuns)
+            .ThenBy(gap => gap.ArticleId)
+            .ToArray();
+
+        if (gaps.Length == 0)
+        {
+            return [];
+        }
+
+        var articleIds = gaps.Select(gap => gap.ArticleId).ToArray();
+        var titles = await dbContext.Posts.AsNoTracking()
+            .Where(post => articleIds.Contains(post.Id) && post.Status == PostStatus.Published && !post.IsDeleted)
+            .Select(post => new { post.Id, post.Title })
+            .ToDictionaryAsync(post => post.Id, post => post.Title, cancellationToken);
+
+        return gaps
+            .Where(gap => titles.ContainsKey(gap.ArticleId))
+            .Take(ArticleGapLimit)
+            .Select(gap => new AgentArticleContentGapDto(
+                gap.ArticleId, titles[gap.ArticleId], gap.PartialRuns, gap.UnresolvedCompletedRuns))
+            .ToArray();
+    }
 
     private sealed record JobObservations
     {

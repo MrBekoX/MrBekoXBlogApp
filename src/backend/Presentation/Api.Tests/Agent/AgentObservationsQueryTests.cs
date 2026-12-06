@@ -51,6 +51,96 @@ public class AgentObservationsQueryTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Observations_AggregateRepeatedArticleGapsWithoutVisitorData()
+    {
+        await using var context = _fixture.CreateContext();
+        var author = new User
+        {
+            UserName = $"gap-author-{Guid.NewGuid():N}",
+            Email = $"gap-{Guid.NewGuid():N}@example.com",
+            PasswordHash = "test-only-not-a-secret",
+        };
+        context.Users.Add(author);
+        await context.SaveChangesAsync();
+
+        BlogPost AddPost(string title, PostStatus status, bool isDeleted = false)
+        {
+            var post = new BlogPost
+            {
+                Title = title,
+                Slug = $"gap-{Guid.NewGuid():N}",
+                Content = "Article body",
+                AuthorId = author.Id,
+                Status = status,
+                IsDeleted = isDeleted,
+            };
+            context.Posts.Add(post);
+            return post;
+        }
+
+        var published = AddPost("Published guide", PostStatus.Published);
+        var sparse = AddPost("One signal", PostStatus.Published);
+        var draft = AddPost("Hidden draft", PostStatus.Draft);
+        var deleted = AddPost("Deleted article", PostStatus.Published, isDeleted: true);
+        await context.SaveChangesAsync();
+
+        const string guestKey = "guest-test-key";
+        const string question = "visitor-question-test-marker";
+        const string unresolved = """{"unresolved_questions":["visitor-question-test-marker"]}""";
+        var recent = DateTime.UtcNow.AddMinutes(-1);
+
+        async Task SeedAsync(BlogPost? post, AgentRunStatus status, string? result, string sourceScope = "article",
+            DateTime? terminalAt = null)
+        {
+            var run = await AgentB10TestHost.SeedRunAsync(context, ownerKey: guestKey,
+                status: status, articleId: post?.Id, resultJson: result, terminalAt: terminalAt ?? recent);
+            run.SourceScope = sourceScope;
+            run.Question = question;
+        }
+
+        await SeedAsync(published, AgentRunStatus.PartiallyCompleted, unresolved);
+        await SeedAsync(published, AgentRunStatus.Completed, unresolved, "article_and_web");
+        await SeedAsync(published, AgentRunStatus.Completed, """{"unresolved_questions":[]}""");
+        await SeedAsync(published, AgentRunStatus.Completed, unresolved, terminalAt: recent.AddDays(-2));
+        await SeedAsync(published, AgentRunStatus.Failed, unresolved);
+        await SeedAsync(published, AgentRunStatus.Cancelled, unresolved);
+        await SeedAsync(published, AgentRunStatus.PartiallyCompleted, unresolved, "profile");
+        await SeedAsync(sparse, AgentRunStatus.PartiallyCompleted, unresolved);
+        await SeedAsync(draft, AgentRunStatus.PartiallyCompleted, unresolved);
+        await SeedAsync(draft, AgentRunStatus.Completed, unresolved);
+        await SeedAsync(deleted, AgentRunStatus.PartiallyCompleted, unresolved);
+        await SeedAsync(deleted, AgentRunStatus.Completed, unresolved);
+        await SeedAsync(null, AgentRunStatus.PartiallyCompleted, unresolved);
+        await SeedAsync(null, AgentRunStatus.Completed, unresolved);
+        await context.SaveChangesAsync();
+
+        async Task<JsonElement> ReadGapsAsync(int windowHours)
+        {
+            await using var readContext = _fixture.CreateContext();
+            var result = await CreateHandler(readContext).Handle(
+                new GetAgentObservationsQueryRequest { WindowHours = windowHours }, CancellationToken.None);
+            Assert.True(result.IsSuccess);
+            var response = JsonSerializer.SerializeToElement(result.Value, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+            Assert.True(response.TryGetProperty("contentGaps", out var gaps), "Expected article gap counts in the admin response.");
+            Assert.DoesNotContain(question, response.GetRawText(), StringComparison.Ordinal);
+            Assert.DoesNotContain(guestKey, response.GetRawText(), StringComparison.Ordinal);
+            return gaps;
+        }
+
+        var day = await ReadGapsAsync(24);
+        var row = Assert.Single(day.GetProperty("articles").EnumerateArray());
+        Assert.Equal(published.Id, row.GetProperty("articleId").GetGuid());
+        Assert.Equal(published.Title, row.GetProperty("title").GetString());
+        Assert.Equal(1, row.GetProperty("partialRuns").GetInt32());
+        Assert.Equal(1, row.GetProperty("unresolvedCompletedRuns").GetInt32());
+        Assert.False(day.GetProperty("sampleLimited").GetBoolean());
+
+        var week = await ReadGapsAsync(168);
+        var weekRow = Assert.Single(week.GetProperty("articles").EnumerateArray());
+        Assert.Equal(2, weekRow.GetProperty("unresolvedCompletedRuns").GetInt32());
+    }
+
+    [Fact]
     public async Task Observations_CountsBacklogAndOutboxDepths()
     {
         var context = _fixture.CreateContext();

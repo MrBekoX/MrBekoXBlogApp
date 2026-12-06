@@ -65,7 +65,7 @@ public class LoginCommandHandler(
                 // Hesabı kilitle
                 updatedUser.LockoutEndTime = DateTime.UtcNow.Add(LockoutDuration);
                 updatedUser.FailedLoginAttempts = 0;
-                await unitOfWork.UsersWrite.UpdateAsync(updatedUser, cancellationToken);
+                await unitOfWork.UsersWrite.SetLoginLockoutAsync(user.Id, updatedUser.LockoutEndTime.Value, cancellationToken);
                 await unitOfWork.SaveChangesAsync(cancellationToken);
             }
 
@@ -87,10 +87,6 @@ public class LoginCommandHandler(
             return Result<AuthResponseDto>.Failure(Error.Forbidden(AuthBusinessRuleMessages.AccountDisabled));
         }
 
-        // Başarılı giriş - lockout bilgilerini sıfırla
-        user.FailedLoginAttempts = 0;
-        user.LockoutEndTime = null;
-
         // Token oluştur
         var accessToken = jwtTokenService.GenerateAccessToken(user);
         var refreshToken = jwtTokenService.GenerateRefreshToken();
@@ -108,9 +104,9 @@ public class LoginCommandHandler(
 
         await unitOfWork.RefreshTokensWrite.AddAsync(refreshTokenEntity, cancellationToken);
 
-        // Son giriş zamanını güncelle
-        user.LastLoginAt = DateTime.UtcNow;
-        await unitOfWork.UsersWrite.UpdateAsync(user, cancellationToken);
+        // Only persist login state. The earlier authentication read may contain stale profile fields.
+        await unitOfWork.UsersWrite.UpdateLastLoginAsync(user.Id, cancellationToken);
+        await unitOfWork.UsersWrite.ResetFailedLoginAttemptsAsync(user.Id, cancellationToken);
 
         await unitOfWork.SaveChangesAsync(cancellationToken);
 

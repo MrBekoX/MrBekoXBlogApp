@@ -96,7 +96,7 @@ const profile = {
       sectionId: 'kisa-profil',
       kind: 'bio',
       title: 'Kısa profil',
-      body: 'Bilgisayar mühendisliği mezunu. Deneme uygulamaları geliştiriyor.',
+      body: 'Bilgisayar mühendisliği mezunu. Web ve mobil uygulamalar geliştiriyor.',
       notes: ['ABOUT-FIXTURE-EXCLUDED-SUMMARY-NOTE'],
     },
     {

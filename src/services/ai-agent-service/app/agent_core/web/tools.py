@@ -195,6 +195,7 @@ class ReadSourceTool(_ExternalWebTool):
         cancel: CancellationToken | None = None,
         deadline: Deadline | None = None,
         events_sink: list["UsageEvent"] | None = None,
+        url_policy: Callable[[str], bool] | None = None,
     ) -> WebSourceRecord:
         """Kaynağı okur; plan A6 kaynak modelini (WebSourceRecord) döndürür.
 
@@ -212,7 +213,7 @@ class ReadSourceTool(_ExternalWebTool):
 
         async def call(attempt: int) -> CallResult:
             await self._backoff(attempt, cancel)
-            content = await self._fetcher.fetch(url, cancel=cancel, deadline=deadline)
+            content = await self._fetcher.fetch(url, cancel=cancel, deadline=deadline, url_policy=url_policy)
             extracted = self._extractor.extract(content)
             return CallResult(value=(content, extracted))
 

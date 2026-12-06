@@ -365,7 +365,7 @@ function AgentChatSession({
                   {turn.status?.result && isTerminalPhase(turn.phase) && (
                     <TurnResult
                       turn={turn}
-                      articleSlug={article?.articleSlug}
+                      article={article}
                       lang={lang}
                       canAskAgain={isLatest && !isRunActive}
                       onAskAgain={() => askAgain(turn)}
@@ -605,13 +605,13 @@ function AssistantBubble({ label, children }: { label: string; children: React.R
 /** Terminal çalışmanın izin verilen sonucu: yanıt/rapor + kaynak kartları. */
 function TurnResult({
   turn,
-  articleSlug,
+  article,
   lang,
   canAskAgain,
   onAskAgain,
 }: {
   turn: AgentTurn;
-  articleSlug?: string;
+  article?: AgentChatPanelProps['article'];
   lang: AgentLang;
   canAskAgain: boolean;
   onAskAgain: () => void;
@@ -661,7 +661,7 @@ function TurnResult({
           <ul className="space-y-1">
             {citations.map((citation, index) => (
               <li key={`${citation.sourceId ?? citation.url ?? index}-${index}`}>
-                <SourceCard citation={citation} articleSlug={articleSlug} lang={lang} />
+                <SourceCard citation={citation} article={article} lang={lang} />
               </li>
             ))}
           </ul>
@@ -677,15 +677,15 @@ const SOURCE_LINK_CLASS =
 /** Kaynak kartı: profil → /about#bölüm; makale → /posts/{slug}#bölüm; web → yalnız http(s). */
 function SourceCard({
   citation,
-  articleSlug,
+  article,
   lang,
 }: {
   citation: AgentRunCitation;
-  articleSlug?: string;
+  article?: AgentChatPanelProps['article'];
   lang: AgentLang;
 }) {
   const t = agentTexts[lang];
-  const link = resolveCitationLink(citation, { articleSlug });
+  const link = resolveCitationLink(citation, article);
 
   switch (link.type) {
     case 'profile':

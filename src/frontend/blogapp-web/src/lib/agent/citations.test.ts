@@ -56,32 +56,48 @@ describe('profile citation', () => {
 });
 
 describe('article citation', () => {
+  const articleId = '11111111-1111-4111-8111-111111111111';
+  const otherArticleId = '22222222-2222-4222-8222-222222222222';
+
   it('sourceId bölümünden /posts/{slug}#bölüm üretir', () => {
     expect(
       resolveCitationLink(
-        { kind: 'article', title: 'B10 makale', sourceId: 'article:1a#giris' },
-        { articleSlug: 'b10-makale' },
+        { kind: 'article', articleId, title: 'B10 makale', sourceId: `article:${articleId}#giris` },
+        { articleId, articleSlug: 'b10-makale' },
       ),
     ).toEqual({ type: 'article', href: '/posts/b10-makale#giris', title: 'B10 makale', section: 'giris' });
   });
 
   it('bölüm parçası URL-kodlanır', () => {
     const link = resolveCitationLink(
-      { kind: 'article', sourceId: 'article:1a#bölüm "x"<y>' },
-      { articleSlug: 'yazi' },
+      { kind: 'article', articleId, sourceId: `article:${articleId}#bölüm "x"<y>` },
+      { articleId, articleSlug: 'yazi' },
     );
     expect(link).toMatchObject({ type: 'article', href: `/posts/yazi#${encodeURIComponent('bölüm "x"<y>')}` });
   });
 
   it('bölümsüz kaynak makale köküne gider', () => {
-    expect(resolveCitationLink({ kind: 'article', sourceId: 'article:1a' }, { articleSlug: 'yazi' })).toMatchObject({
+    expect(resolveCitationLink({ kind: 'article', articleId, sourceId: `article:${articleId}` },
+      { articleId, articleSlug: 'yazi' })).toMatchObject({
       href: '/posts/yazi',
       section: null,
     });
   });
 
   it('slug yoksa (makalesiz panel) bağlantı uydurulmaz', () => {
-    expect(resolveCitationLink({ kind: 'article', sourceId: 'article:1a#giris' }).type).toBe('text');
+    expect(resolveCitationLink({ kind: 'article', articleId, sourceId: `article:${articleId}#giris` },
+      { articleId }).type).toBe('text');
+  });
+
+  it.each([otherArticleId, null])('atıf kimliği %s açık makaleye bağlanmaz', (citedArticleId) => {
+    expect(resolveCitationLink(
+      { kind: 'article', articleId: citedArticleId, title: 'Kaynak makale', sourceId: `article:${otherArticleId}#giris` },
+      { articleId, articleSlug: 'yazi' },
+    )).toEqual({ type: 'text', kind: 'article', title: 'Kaynak makale', detail: '#giris' });
+  });
+
+  it('açık makale kimliği yoksa slug tek başına bağlantı üretmez', () => {
+    expect(resolveCitationLink({ kind: 'article', articleId }, { articleSlug: 'yazi' }).type).toBe('text');
   });
 
   it('articleCitationSection', () => {

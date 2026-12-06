@@ -10,6 +10,8 @@ Kesin kararlarda model çağrısı YOKTUR (plan A1: karar bir kez, model
 
 from __future__ import annotations
 
+import json
+
 import pytest
 from pydantic import ValidationError
 
@@ -18,6 +20,7 @@ from routing_helpers import make_context, run
 
 from agent_core.errors import AgentErrorCode, PortError
 from agent_core.models import AgentMode, ModePreference, RouteDecision, RunIntent, SourceScope
+from agent_core.ports import ModelResponse, ModelUsage
 from agent_core.routing import (
     clarification_question_for,
     decide_mode,
@@ -104,13 +107,15 @@ def test_long_multi_part_question_without_research_signal_stays_analysis() -> No
     question = (
         "Kuyruk sınırı nasıl ayarlanır ve kuyruk dolunca QueueFull istisnası "
         "nasıl yönetilir ve kod örneğindeki aktarım döngüsü hangi adımlarla işleri "
-        "sınırlı kuyruğa taşır ve bu davranış makaledeki hangi bölümlerde açıklanır"
+        "sınırlı kuyruğa taşır ve bu davranış makaledeki hangi bölümlerde açıklanır "
+        "ve her bölümde kullanılan parametrelerin kesin adları ile önerilen varsayılan değerler nedir"
     )
     context = make_context(question=question, article_id="post-1")
 
     decision = decide(context)
 
     assert decision.selected_mode is AgentMode.ANALYSIS
+    assert decision.needs_web is False
     assert len(split_answer_headings(question)) >= 2
 
 
@@ -190,6 +195,46 @@ def test_article_reference_without_context_falls_back_to_rules_without_model() -
     assert decision.needs_clarification is False
     assert decision.selected_mode is AgentMode.FAST
     assert decision.budget_profile_id == "router-profile"
+
+
+@pytest.mark.parametrize(
+    ("suggested_mode", "suggested_intent", "needs_web", "expected_mode", "expected_intent"),
+    [
+        ("deep_research", "research", True, AgentMode.FAST, RunIntent.ARTICLE_QA),
+        ("deep_research", "research", False, AgentMode.FAST, RunIntent.ARTICLE_QA),
+        ("fast", "collaboration", False, AgentMode.FAST, RunIntent.ARTICLE_QA),
+        ("analysis", "article_qa", False, AgentMode.ANALYSIS, RunIntent.ARTICLE_QA),
+    ],
+)
+def test_model_classification_cannot_enable_capabilities(
+    suggested_mode, suggested_intent, needs_web, expected_mode, expected_intent,
+) -> None:
+    context = make_context(
+        question=(
+            "Makalede anlatılan asyncio kuyruk sınırı önerisine göre önerilen değer "
+            "aralığının tam olarak kaç ile kaç arasında olduğunun cevabını, makaledeki "
+            "kuyruk bölümünde geçen öneriyle uyumlu, tek parça kalan kısa bir yanıt "
+            "olarak bana yazabilir misin"
+        ),
+        article_id="post-1",
+    )
+
+    class Router:
+        async def complete(self, request, *, cancel=None):
+            self.request = request
+            return ModelResponse(
+                text=json.dumps({"selected_mode": suggested_mode, "intent": suggested_intent, "needs_web": needs_web}),
+                usage=ModelUsage(), finished_at=routing_helpers.NOW,
+            )
+
+    router = Router()
+    decision = run(route_for_context(context, router_model=router))
+
+    assert decision.selected_mode is expected_mode
+    assert decision.intent is expected_intent
+    assert decision.needs_web is False
+    assert decision.budget_profile_id == context.budget_profile.name
+    assert json.loads(router.request.prompt) == {"question": context.question, "language": "tr", "article_bound": True}
 
 
 # --- RouteDecision sözleşmesi (A5 alanları + A1 uyumu) ---

@@ -654,6 +654,14 @@ async def _dispatch_plan(
         )
         return collab_outcome
 
+    # Older prepared runs can carry deep research mode without web authorization.
+    if route.selected_mode is AgentMode.DEEP_RESEARCH and not route.needs_web:
+        return _terminal_outcome(prepared, started_at, PortError(
+            AgentErrorCode.VALIDATION_ERROR,
+            "Deep research requires web authorization from routing policy",
+            port="execute_plan",
+        ))
+
     # Research requires actual article content and configured evidence tools.
     # Never substitute the legacy bare-prompt completion for missing capability.
     if route.selected_mode is AgentMode.DEEP_RESEARCH and (

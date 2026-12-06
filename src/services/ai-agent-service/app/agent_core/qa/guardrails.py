@@ -20,12 +20,15 @@ from __future__ import annotations
 
 import re
 from decimal import Decimal, InvalidOperation
+from string import punctuation
 
 from ..content.anchors import fold_text
 from ..content.models import IndexedChunk
 from ..models import SourceReference
 from .models import QaSectionRef
 from .text import salient_tokens
+
+_MARKDOWN_LABEL_PUNCTUATION = re.compile(f"([{re.escape(punctuation)}])")
 
 __all__ = [
     "ATTRIBUTION_SUPPORT_MIN_TOKENS",
@@ -255,7 +258,10 @@ def append_source_block(answer: str, sections: list[QaSectionRef]) -> str:
     lines = ["", "", "Kaynak bölümü:"]
     for section in sections:
         label = (
-            " > ".join(section.heading_path)
+            " > ".join(
+                _MARKDOWN_LABEL_PUNCTUATION.sub(r"\\\1", " ".join(heading.split()))
+                for heading in section.heading_path
+            )
             if section.heading_path
             else f"bölüm {section.chunk_index}"
         )

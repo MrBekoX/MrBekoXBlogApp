@@ -164,7 +164,7 @@ def test_successful_research_journals_search_model_tokens_and_reads_evidence_sep
             max_duration_seconds=30, max_model_calls=2, max_total_tokens=8000))
     text = "The fetched documentation independently describes bounded queues."
 
-    async def fetch(self, url, *, cancel, deadline):
+    async def fetch(self, url, *, cancel, deadline, url_policy=None):
         # The reader's call has no authorization headers from the search port.
         assert url == "https://example.org/primary"
         return FetchedContent(requested_url=url, final_url=url, status_code=200, content_type="text/plain",

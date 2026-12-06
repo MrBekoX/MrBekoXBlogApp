@@ -240,6 +240,27 @@ def test_repository_legacy_summary_comes_from_canonical_source() -> None:
     assert summary.links["linkedin"].startswith("https://www.example.invalid/")
 
 
+@pytest.mark.parametrize("excluded_section", ["faq", "education", "skills"])
+def test_repository_legacy_summary_excludes_non_retrievable_sections(tmp_path, excluded_section) -> None:
+    target = copy_profile(tmp_path)
+    sections = ("faq", "education", "skills")
+
+    def set_section_visibility(content: dict) -> None:
+        for section_id in sections:
+            section = section_by_id(content, section_id)
+            section["body"] = f"Fixture summary marker for {section_id}."
+            section["retrievable"] = section_id != excluded_section
+
+    rewrite_profile(target, set_section_visibility)
+    summary = run(CanonicalProfileRepository(target).get_profile())
+
+    summary_text = "\n".join([summary.description or "", *summary.skills])
+    assert f"Fixture summary marker for {excluded_section}." not in summary_text
+    for section_id in sections:
+        if section_id != excluded_section:
+            assert f"Fixture summary marker for {section_id}." in summary_text
+
+
 def test_manifest_and_profile_are_valid_json_files() -> None:
     # Paket/servis dağıtımında okunan dosyalar (A33 Python tarafı): ham byte hash'i sabittir.
     directory = canonical_dir()

@@ -67,6 +67,16 @@ def test_source_block_appends_verified_links() -> None:
     assert f"[{helpers.QA_TITLE} > Kuyruk sınırı]({sections[0].url})" in answer
 
 
+def test_source_block_keeps_heading_punctuation_literal() -> None:
+    section = build_section_refs([KUYRUK])[0].model_copy(update={
+        "heading_path": ["Guide [Core]", "Literal *Examples* (v2)"],
+    })
+
+    answer = append_source_block("Verified answer.", [section])
+
+    assert answer.endswith(r"- [Guide \[Core\] > Literal \*Examples\* \(v2\)]" + f"({section.url})")
+
+
 def test_source_block_without_sections_keeps_answer() -> None:
     assert append_source_block("Yanıt.", []) == "Yanıt."
 

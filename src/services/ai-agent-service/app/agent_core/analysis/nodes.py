@@ -22,7 +22,6 @@ daha geniş ``top_k`` ile daha çok araç çağrısı harcar (farklı adımlar/b
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable
@@ -46,7 +45,7 @@ from ..models import (
     split_generation_delta,
 )
 from ..ports import BudgetKind, ContentRepository, ModelRequest, ProgressSink
-from ..qa.nodes import ARTICLE_PROMPT_DATA_POLICY, build_article_prompt_data, insufficient_answer
+from ..qa.nodes import ARTICLE_PROMPT_DATA_POLICY, build_bounded_article_prompt, insufficient_answer
 from ..qa.retrieval import ArticleRetriever
 from ..qa.guardrails import (
     append_source_block,
@@ -342,30 +341,31 @@ def build_analysis_system_prompt(language: str) -> str:
     return _ANALYSIS_SYSTEM_TEMPLATE.format(language=language)
 
 
-def build_analysis_user_prompt(state: AnalysisState) -> str:
-    """Yalnız kanıtla desteklenen bölümleri ve başlıkları modelle paylaşır."""
+def _build_analysis_prompt(state: AnalysisState) -> tuple[str, list[IndexedChunk]]:
     coverage = state.get("coverage")
     retrieved = list(state.get("retrieved") or [])
-    supported_indexes: set[int] = set()
-    if coverage is not None:
-        for matches in coverage.supported.values():
-            supported_indexes.update(matches)
+    support = coverage.supported if coverage is not None else {}
+    supported_indexes = {index for matches in support.values() for index in matches}
+    first_per_heading = {matches[0] for matches in support.values() if matches}
     evidence_records = [record for record in retrieved if record.chunk_index in supported_indexes]
     analysis_plan = state.get("plan")
-    payload = build_article_prompt_data(
+    headings = [part.text for index, part in enumerate(analysis_plan.headings) if support.get(index)] if analysis_plan else []
+    return build_bounded_article_prompt(
         state["context"], evidence_records, selected_text_ok=state.get("selected_text_ok") is True,
+        headings=headings, priority_indexes=first_per_heading,
     )
-    payload["headings"] = [
-        part.text for index, part in enumerate(analysis_plan.headings) if coverage.supported.get(index)
-    ] if analysis_plan is not None and coverage is not None else []
-    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
 
-def build_generation_request(deps: AnalysisDeps, state: AnalysisState) -> ModelRequest:
+def build_analysis_user_prompt(state: AnalysisState) -> str:
+    """Yalnız kanıtla desteklenen bölümleri ve başlıkları modelle paylaşır."""
+    return _build_analysis_prompt(state)[0]
+
+
+def build_generation_request(deps: AnalysisDeps, state: AnalysisState, *, prompt: str | None = None) -> ModelRequest:
     """Analysis üretim isteği; deterministik ve mod etiketli."""
     context = state["context"]
     return ModelRequest(
-        prompt=build_analysis_user_prompt(state),
+        prompt=build_analysis_user_prompt(state) if prompt is None else prompt,
         system=build_analysis_system_prompt(context.language),
         metadata={"run_id": context.run_id, "flow": "article_analysis", "mode": deps.mode.value},
     )
@@ -377,8 +377,13 @@ def make_generate(deps: AnalysisDeps) -> Callable[[AnalysisState], Any]:
     async def generate(state: AnalysisState) -> dict:
         assert_active(deps.tasks.cancel, deps.deadline)
         context = state["context"]
+        prompt, evidence = _build_analysis_prompt(state)
+        if not evidence:
+            return {"draft_answer": ""}
         await _publish(deps.progress, context.run_id, ProgressKind.GENERATION_STARTED, "analysis yanıtı üretiliyor")
-        request = await deps.guard.prepare_model_request(build_generation_request(deps, state), max_output_tokens=3072)
+        request = await deps.guard.prepare_model_request(
+            build_generation_request(deps, state, prompt=prompt), max_output_tokens=3072,
+        )
 
         async def generate_call(_attempt: int) -> CallResult:
             async def on_delta(chunk: str) -> None:
@@ -415,12 +420,14 @@ def make_control(deps: AnalysisDeps) -> Callable[[AnalysisState], Any]:
                 "kaynak kontrolü için analysis taslağı yok",
                 port="analysis.control",
             )
-        retrieved = list(state.get("retrieved") or [])
+        _, retrieved = _build_analysis_prompt(state)
         evidence = [GroundingEvidence(f"S{index}", record.chunk.content,
-                    (record.canonical_url,) if record.canonical_url else ())
+                    (record.canonical_url,) if record.canonical_url else (), language=record.language)
                     for index, record in enumerate(retrieved, start=1)]
         checked = await verify_answer(answer=draft, question=context.question, evidence=evidence,
-            model=deps.model, guard=deps.guard, action_id="analysis:verify", cancel=deps.tasks.cancel, deadline=deps.deadline)
+            model=deps.model, guard=deps.guard, action_id="analysis:verify", cancel=deps.tasks.cancel,
+            deadline=deps.deadline, require_question_answer=True, answer_language=context.language,
+            recover_invalid_verdict=True)
         controlled, removed = checked.answer, len(checked.rejected)
         cited = [record for index, record in enumerate(retrieved, start=1) if f"S{index}" in checked.labels]
         if not controlled:
@@ -500,7 +507,7 @@ def make_finalize(deps: AnalysisDeps) -> Callable[[AnalysisState], Any]:
             status=RunStatus.COMPLETED,
             answer=answer,
             citations=citations,
-            source_scope=SourceScope.ARTICLE,
+            source_scope=SourceScope.ARTICLE if citations else SourceScope.GENERAL,
             mode_upgrades=upgrades,
             usage=usage,
         )

@@ -12,6 +12,7 @@ import pytest
 
 from agent_core.adapters.config import LlmProviderSettings
 from agent_core.adapters.openai_provider import MAX_EVENT_BYTES, OpenAiModelProvider
+from agent_core.analysis.models import HeadingCoverage
 from agent_core.analysis.nodes import make_generate as analysis_generate
 from agent_core.budget.guard import (
     BudgetGuard, CallResult, estimate_model_input_tokens, estimate_model_tokens,
@@ -176,6 +177,12 @@ def test_real_generation_nodes_commit_3000_tokens_and_bound_output(factory, mode
         tasks = TaskContext(run_id=context.run_id, guard=guard, artifacts=InMemoryArtifactStore())
         deps = SimpleNamespace(guard=guard, tasks=tasks, model=Model(), progress=None, deadline=None, mode=mode)
         state = {"context": context, "retrieved": [], "claims": [], "evidence_records": []}
+        if mode is not AgentMode.DEEP_RESEARCH:
+            source = "The recommended queue size is 100."
+            state["retrieved"] = [IndexedChunk(chunk=ArticleChunk(article_id="queue", article_revision=1,
+                chunk_index=0, content=source, char_start=0, char_end=len(source)), content_hash=compute_content_hash(source),
+                heading_path=["Queue"], anchor="queue", language="en")]
+            state["coverage"] = HeadingCoverage(supported={0: [0]})
         result = await factory(deps)(state)
         assert requests[0].max_output_tokens is not None
         assert 0 < requests[0].max_output_tokens < policy.max_total_tokens

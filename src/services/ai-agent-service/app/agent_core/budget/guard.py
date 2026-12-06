@@ -243,15 +243,16 @@ class BudgetGuard:
         deadline: Deadline | None = None,
         token_estimate: int | None = None,
         events_sink: list["UsageEvent"] | None = None,
+        allow_retry: bool = True,
     ) -> GuardedOutcome:
-        """Trace external tool work while preserving the reservation boundary."""
+        """Admit work under budget, with optional single-attempt execution."""
         scope = trace_operation("tool") if kind in {
             BudgetKind.TOOL_CALL, BudgetKind.WEB_SEARCH_CALL, BudgetKind.SOURCE_PAGE_READ,
         } else nullcontext()
         with scope:
             return await self._guarded(
                 action_id=action_id, kind=kind, call=call, cancel=cancel, deadline=deadline,
-                token_estimate=token_estimate, events_sink=events_sink,
+                token_estimate=token_estimate, events_sink=events_sink, allow_retry=allow_retry,
             )
 
     async def _guarded(
@@ -264,6 +265,7 @@ class BudgetGuard:
         deadline: Deadline | None = None,
         token_estimate: int | None = None,
         events_sink: list["UsageEvent"] | None = None,
+        allow_retry: bool,
     ) -> GuardedOutcome:
         """Dış çağrıyı rezervasyon + kullanım kaydı + sınırlı retry ile yürütür.
 
@@ -278,7 +280,7 @@ class BudgetGuard:
                 dolan son ``provider_error``/``timeout``.
         """
         events: list[UsageEvent] = []
-        max_attempts = self._policy.max_attempts_per_action
+        max_attempts = self._policy.max_attempts_per_action if allow_retry else 1
         operation = "chat" if kind is BudgetKind.MODEL_CALL else "tool" if kind in {
             BudgetKind.TOOL_CALL, BudgetKind.WEB_SEARCH_CALL, BudgetKind.SOURCE_PAGE_READ,
         } else None

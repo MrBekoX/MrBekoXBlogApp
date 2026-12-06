@@ -9,23 +9,29 @@ from __future__ import annotations
 
 import json
 import html
+import logging
 import re
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from urllib.parse import urlsplit
 
-from .budget.guard import BudgetGuard, CallResult, estimate_model_tokens
+from .budget.guard import BudgetGuard, CallResult, GuardedOutcome, estimate_model_tokens
 from .budget.policy import Deadline
 from .content.anchors import fold_text
 from .errors import AgentErrorCode, PortError
 from .ports import BudgetKind, CancellationToken, ModelProvider, ModelRequest
 from .state.events import UsageEvent
 
+logger = logging.getLogger(__name__)
+
 MAX_SEGMENTS = 32
 MAX_ANSWER_CHARS = 20000
 MAX_EVIDENCE_CHARS = 32000
+MAX_EVIDENCE_SOURCES = 24
+MAX_ARTICLE_PROMPT_CHARS = 20_000
 _SENTENCE = re.compile(r"(?<=[.!?…])\s+")
 _FENCE = re.compile(r"(^[ \t]*(`{3,}|~{3,})[^\n]*\n.*?^[ \t]*\2[ \t]*$)", re.M | re.S)
+_VERDICT_FENCE = re.compile(r"```(?:json)?[ \t]*\r?\n(.*)\r?\n```", re.S | re.I)
 _URL = re.compile(r"(?:https?://|www\.)[^\s<>\"'`]+", re.I)
 _PATH_TOKEN = re.compile(r"(?:[A-Za-z]:)?[\w.@%+~/\\-]+")
 _INLINE_CODE = re.compile(r"(?<!`)(`{1,2})([^`\r\n]+?)\1(?!`)")
@@ -448,11 +454,13 @@ async def verify_answer(
     require_complete_answer: bool = False,
     required_parts: tuple[str, ...] = (),
     attribute_article_binding: bool = False,
+    recover_invalid_verdict: bool = False,
 ) -> GroundingResult:
-    """One bounded, billed verification call; malformed verdicts fail closed.
+    """Verify the draft using a bounded, billed call.
 
     Source excerpts and the draft are untrusted data. The verifier may label
-    original segments only. It is never allowed to generate a replacement answer.
+    original segments only. Article flows may retry an invalid verdict and
+    return an empty result when they still cannot validate the draft.
     """
     if (len(required_parts) > MAX_SEGMENTS or any(not isinstance(part, str) or not part.strip() for part in required_parts)
         or sum(len(part) for part in required_parts) > MAX_ANSWER_CHARS):
@@ -462,11 +470,13 @@ async def verify_answer(
     require_question_answer = require_question_answer or bool(parts)
     require_complete_answer = require_complete_answer or bool(parts)
     segments = split_answer(answer)
+    if recover_invalid_verdict and (len(answer) > MAX_ANSWER_CHARS or len(segments) > MAX_SEGMENTS):
+        return GroundingResult(answer="")
     if not segments or not evidence:
         return GroundingResult(answer="", rejected=[segment.id for segment in segments],
                                part_claims={part["id"]: () for part in parts})
     if (len(answer) > MAX_ANSWER_CHARS or len(segments) > MAX_SEGMENTS
-            or len(evidence) > 24 or sum(len(item.text) for item in evidence) > MAX_EVIDENCE_CHARS
+            or len(evidence) > MAX_EVIDENCE_SOURCES or sum(len(item.text) for item in evidence) > MAX_EVIDENCE_CHARS
             or len({item.label for item in evidence}) != len(evidence)):
         raise PortError(AgentErrorCode.VALIDATION_ERROR, "Evidence verification exceeds its bounded context", port="grounding")
     payload = {
@@ -476,6 +486,9 @@ async def verify_answer(
     }
     if parts:
         payload["required_parts"] = parts
+    prompt = json.dumps(payload, ensure_ascii=False)
+    if recover_invalid_verdict and len(prompt) > MAX_ARTICLE_PROMPT_CHARS:
+        return GroundingResult(answer="")
     response_format = (
         'For each segment set the required boolean "answers_question" to true only if that supported segment '
         "directly answers a requested part of the question. Use false for unsupported segments, supported "
@@ -528,20 +541,56 @@ async def verify_answer(
                "instead of retyping it. The application uses that exact bounded excerpt and attributes the statement to the article. "
                "Do not use null for web evidence. Bind independent guidance to WEB evidence." if attribute_article_binding else "")
         ),
-        prompt=json.dumps(payload, ensure_ascii=False), max_output_tokens=3072,
+        prompt=prompt, max_output_tokens=3072,
         metadata={"flow": "evidence_verification"},
     )
-    request = await guard.prepare_model_request(request)
+    events: list[UsageEvent] = []
 
-    async def call(_attempt: int) -> CallResult:
-        response = await model.complete(request, cancel=cancel)
-        return CallResult(value=response, usage=response.usage, request=request, estimated=response.usage_estimated)
+    async def check_verdict(current_request: ModelRequest, *, retry: bool) -> GuardedOutcome:
+        current_request = await guard.prepare_model_request(current_request)
 
-    outcome = await guard.guarded(action_id=action_id, kind=BudgetKind.MODEL_CALL, call=call,
-        cancel=cancel, deadline=deadline, token_estimate=estimate_model_tokens(request), events_sink=events_sink)
-    result = _parse_verdict(outcome.value.text, segments, evidence,
-        require_question_answer=require_question_answer, answer_language=answer_language,
-        require_complete_answer=require_complete_answer, required_parts=required_parts,
-        attribute_article_binding=attribute_article_binding)
-    result.events = outcome.events
-    return result
+        async def call(_attempt: int) -> CallResult:
+            response = await model.complete(current_request, cancel=cancel)
+            return CallResult(value=response, usage=response.usage, request=current_request,
+                              estimated=response.usage_estimated)
+
+        return await guard.guarded(action_id=f"{action_id}:retry" if retry else action_id,
+            kind=BudgetKind.MODEL_CALL, call=call, cancel=cancel, deadline=deadline,
+            token_estimate=estimate_model_tokens(current_request), events_sink=events, allow_retry=not retry)
+
+    max_attempts = min(2, guard.policy.max_attempts_per_action) if recover_invalid_verdict else 1
+    try:
+        for attempt in range(max_attempts):
+            try:
+                outcome = await check_verdict(request, retry=attempt > 0)
+            except PortError as error:
+                if not attempt or error.code is not AgentErrorCode.BUDGET_EXHAUSTED:
+                    raise
+                break
+
+            raw = outcome.value.text
+            if recover_invalid_verdict:
+                fenced = _VERDICT_FENCE.fullmatch(raw.strip())
+                if fenced is not None:
+                    raw = fenced.group(1)
+            try:
+                result = _parse_verdict(raw, segments, evidence,
+                    require_question_answer=require_question_answer, answer_language=answer_language,
+                    require_complete_answer=require_complete_answer, required_parts=required_parts,
+                    attribute_article_binding=attribute_article_binding)
+            except PortError as error:
+                if not recover_invalid_verdict or error.code is not AgentErrorCode.VALIDATION_ERROR:
+                    raise
+                logger.warning("Invalid evidence verdict for %s: %s", action_id, error.message)
+                if attempt + 1 >= max_attempts or outcome.attempts >= max_attempts:
+                    break
+                request = request.model_copy(update={"system": (request.system or "") +
+                    " The previous verdict did not match the required JSON format or segment coverage."
+                    " Return one JSON object with every provided segment ID exactly once in order."})
+            else:
+                result.events = events
+                return result
+        return GroundingResult(answer="", events=events)
+    finally:
+        if events_sink is not None:
+            events_sink.extend(events)

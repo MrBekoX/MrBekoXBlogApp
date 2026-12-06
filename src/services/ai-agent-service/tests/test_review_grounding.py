@@ -15,7 +15,7 @@ from agent_core.ports import ModelResponse, ModelUsage
 from agent_core.qa.guardrails import ground_answer, neutralize_attributions, select_citations
 from agent_core.qa.models import QaFlowConfig
 from agent_core.qa.nodes import QaDeps, make_control, make_generate
-from agent_core.analysis.models import AnalysisConfig
+from agent_core.analysis.models import AnalysisConfig, HeadingCoverage
 from agent_core.analysis.nodes import AnalysisDeps, make_control as analysis_control, make_generate as analysis_generate
 from agent_core.state.artifacts import InMemoryArtifactStore
 
@@ -98,9 +98,7 @@ def test_unverified_drafts_are_never_streamed_and_control_publishes_only_support
                                      finished_at=datetime.now(timezone.utc))
             async def complete(self, request, *, cancel):
                 import json
-                result = {"segments": [{"id": "A1", "supported": False, "evidence": []}]}
-                if not analysis:
-                    result["segments"][0]["answers_question"] = False
+                result = {"segments": [{"id": "A1", "supported": False, "answers_question": False, "evidence": []}]}
                 return ModelResponse(text=json.dumps(result), usage=ModelUsage(prompt_tokens=20, completion_tokens=10),
                                      finished_at=datetime.now(timezone.utc))
 
@@ -110,7 +108,7 @@ def test_unverified_drafts_are_never_streamed_and_control_publishes_only_support
         deps = AnalysisDeps(config=AnalysisConfig(), **kwargs) if analysis else QaDeps(config=QaFlowConfig(), **kwargs)
         generate = analysis_generate(deps) if analysis else make_generate(deps)
         control = analysis_control(deps) if analysis else make_control(deps)
-        state = {"context": context, "retrieved": [source]}
+        state = {"context": context, "retrieved": [source], "coverage": HeadingCoverage(supported={0: [source.chunk_index]})}
         generated = await generate(state)
         assert not any(event.kind is ProgressKind.GENERATION_DELTA for event in emitted)
         controlled = await control({**state, **generated})

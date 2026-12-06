@@ -38,9 +38,10 @@ uygulama; doğrulanmış politika profiline eşle."
     terimi (``profile.detection``) "açıkla/explain/özetle" ve araştırma
     sinyallerinin ÖNÜNDE profil niyetidir (sahibin eğitimini sormak →
     PROFILE); "CQRS nedir?" gibi sahip göndermesiz teknik sorular etkilenmez.
-    Açık makale göndermesi ("bu makalede ...") ve kişisel bağlam sinyali bu
-    sınıflamayı ezer; makaleye bağlı bağlamda zayıf takma adlar ("yazar")
-    sayılmaz. v1'de A9 PROJECTS/CONTENT_SUGGESTION sınıflaması korunur.
+    Açık makale göndermesi ("bu makalede ...") ve kişisel bağlam sinyali
+    önceliklidir. Açıkça blog sahibinin özel bilgisini isteyen makale soruları
+    profil gizlilik politikasına gider. Makaleye bağlı bağlamda zayıf takma adlar
+    ("yazar") sayılmaz. v1'de A9 PROJECTS/CONTENT_SUGGESTION sınıflaması korunur.
   * AUTO ziyaretçi-kimliği belirsizliği ("Ben kimim?", "Who am I?") →
     PROFILE + ``VISITOR_IDENTITY_ROUTE_REASON`` gerekçe işareti: korpus
     gerektirmeyen kısa, tamamlanmış netleştirme (``needs_input`` DEĞİL).
@@ -103,6 +104,7 @@ __all__ = [
 #: Who am I gerekçeleri (deterministik; router modeli sorulmaz).
 WHO_AM_I_REASON = "who_am_i konusu: yalnız onaylı public profil kaynağı (web yok)"
 OWNER_PROFILE_REASON = "blog sahibi sorusu: onaylı public profil kaynağından cevap (web yok)"
+RESEARCH_ARTICLE_REQUIRED_REASON = "derin araştırma için makale bağlamı gerekli"
 
 #: Sinyalsiz sorularda router modelinin devreye girdiği uzunluk eşiği.
 AMBIGUOUS_QUESTION_THRESHOLD = 160
@@ -111,12 +113,54 @@ AMBIGUOUS_QUESTION_THRESHOLD = 160
 #: başlıkta birleşir (sınırsız alt soru yok — bütçe disiplini).
 MAX_ANSWER_HEADINGS = 4
 
-#: Derin araştırma gerektiren konu sinyalleri (tr/en). Alt dizin eşleşmesi,
-#: küçük harfe katlanmış soru üzerinde yapılır.
-_RESEARCH_SIGNALS = (
-    "araştır", "incele", "derin", "rapor hazırla", "güncel durumu",
-    "trend", "trends", "research", "deep dive", "state of", "literature",
-    " alt soru", "kaç aşama",
+#: Dış kanıt niyetini alıntılanan terimlerden çıkarmamak için başlıkları ve komut adlarını atla.
+_QUOTED_TEXT = re.compile(
+    r""" "[^"\n]*" | “[^”\n]*” | «[^»\n]*» | ‘[^’\n]*’ | `[^`\n]*` | (?<!\w)'[^'\n]*'(?!\w) """,
+    re.VERBOSE,
+)
+
+#: Yalnızca makale kullanma veya web kullanmama yönündeki açık kapsam istekleri.
+_LOCAL_RESEARCH_SCOPE = re.compile(
+    r"\b(?:(?:yalniz(?:ca)?|sadece) (?:bu )?(?:makale(?:ye|yi|den|yle)|yazi(?:ya|yi|dan|yla)|met(?:ne|ni|inden|inle))"
+    r"|(?:web(?:i|de)?|internet(?:i|te)?|dis kaynak(?:lari|lara)?) "
+    r"(?:kullanma|arama|tarama|basvurma)(?:dan|yin)?"
+    r"|(?:use|using|based on|cite) (?:only|solely) (?:this|the) (?:article|post|text)"
+    r"|(?:without (?:using|searching|browsing)|do not (?:use|search|browse)|don't (?:use|search|browse)) "
+    r"(?:the )?(?:web|internet|external sources)|no web(?: search| browsing)?)\b"
+)
+
+_ARTICLE_ATTRIBUTION = re.compile(
+    r"\b(?:(?:makaleye|yaziya|metne) (?:gore|dayanarak)"
+    r"|(?:according to|based on) (?:this|the) (?:article|post|text))\b"
+)
+
+#: Katlanmış metinde eylem ve çok aşamalı araştırma kalıpları.
+_RESEARCH_REQUEST = re.compile(
+    r"\b(?:arastir(?:in(?:iz)?|ir misin(?:iz)?|abilir misin(?:iz)?)?"
+    r"|incele(?:yin(?:iz)?|r misin(?:iz)?|yebilir misin(?:iz)?)?"
+    r"|arastirma yap\w*|rapor hazirla\w*|alt sorular?|kac asama"
+    r"|(?:please|can you|could you) research|research (?:this|the|how|why|whether)"
+    r"|deep dive|(?:do|conduct|start) deep research|state of the art|literature review"
+    r"|trend(?:s|ler\w*)?)\b"
+)
+
+_EXTERNAL_EVIDENCE_SOURCE = re.compile(
+    r"\b(?:resm[iî](?: [\w.-]+){0,4} (?:belge|dokumantasyon|kaynak)\w*"
+    r"|(?:bagimsiz|hakemli|kontrollu)(?: bir)? (?:calisma|arastirma)\w*"
+    r"|birincil (?:arastirma|kaynak)\w*"
+    r"|official(?: [\w.-]+){0,4} (?:docs|documentation|sources?)"
+    r"|(?:independent|peer-reviewed|controlled) (?:study|studies|research)"
+    r"|primary (?:research|sources?))\b"
+)
+
+#: Atıf ifadesi dış kaynağa bağlanmalı; "makaleye göre" tek başına web isteği değildir.
+_EXTERNAL_EVIDENCE_ATTRIBUTION = re.compile(
+    rf"{_EXTERNAL_EVIDENCE_SOURCE.pattern} (?:gore|dayanarak|kullanarak)\b"
+    rf"|\b(?:cite|using|based on|according to)(?: the)? {_EXTERNAL_EVIDENCE_SOURCE.pattern}"
+)
+
+_EVIDENCE_REQUEST = re.compile(
+    r"\b(?:dogrula\w*|kaynak goster\w*|atif yap\w*|var mi|verify|is there|are there)\b"
 )
 
 #: Güncel dış kanıt belirteçleri (katlanmış belirteç düzeyi; "güncellerim"
@@ -124,16 +168,22 @@ _RESEARCH_SIGNALS = (
 _FRESHNESS_TOKENS = frozenset(
     {"guncel", "guncellici", "guncelligi", "guncelligini", "latest", "newest", "recent"}
 )
+_FRESHNESS_RELEASE = re.compile(r"\ben (?:yeni|son) surum\w*\b")
 
 #: Karşılaştırma/senaryo uyarlama belirteçleri (katlanmış belirteç düzeyi).
 _COMPARISON_TOKENS = frozenset(
     {"fark", "farki", "karsilastir", "karsilastirma", "hangisi", "versus", "compare", "comparison", "difference"}
 )
+_APPLICATION_QUESTION = re.compile(
+    r"\b(?:nasil (?:kullan(?:irim|abilirim|ilir|maliyim)"
+    r"|uygula(?:rim|yabilirim|nir|maliyim)|uyarla(?:rim|yabilirim|nir|maliyim))"
+    r"|how (?:can|could|should|do) (?:i|we) (?:use|apply|adapt))\b"
+)
 
 #: Açıklama/kod analizi sinyalleri: seçili metin varsa veya soru açıklama isterse.
-_ANALYSIS_SIGNALS = (
-    "açıkla", "nasıl çalışır", "kod", "ne yapıyor", "explain", "how does",
-    "what does", "walk through", "review",
+_ANALYSIS_REQUEST = re.compile(
+    r"\b(?:acikla(?:yin(?:iz)?|r misin(?:iz)?|yabilir misin(?:iz)?)?"
+    r"|nasil calis(?:ir|iyor)|kod\w*|ne yapiyor|explain|how does|what does|walk through|review)\b"
 )
 
 #: Makale bağlamına açık göndermeler; bağlam yokken belirsizlik sinyalidir
@@ -221,9 +271,23 @@ def _tokens_of(question: str) -> set[str]:
     return set(tokenize(question))
 
 
+def _unquoted_question(question: str) -> str:
+    return " ".join(_folded(_QUOTED_TEXT.sub(" ", question)).split())
+
+
 def _has_research_signal(question: str) -> bool:
-    folded = _folded(question)
-    return any(signal in folded for signal in _RESEARCH_SIGNALS)
+    folded = _unquoted_question(question)
+    if _LOCAL_RESEARCH_SCOPE.search(folded):
+        return False
+    return bool(
+        _RESEARCH_REQUEST.search(folded)
+        or _EXTERNAL_EVIDENCE_ATTRIBUTION.search(folded)
+        or (
+            not _ARTICLE_ATTRIBUTION.search(folded)
+            and _EXTERNAL_EVIDENCE_SOURCE.search(folded)
+            and _EVIDENCE_REQUEST.search(folded)
+        )
+    )
 
 
 def is_freshness_question(question: str) -> bool:
@@ -232,12 +296,18 @@ def is_freshness_question(question: str) -> bool:
     Belirteç düzeyi eşleşme, "nasıl güncellerim" gibi eylem sorularını
     araştırmaya yönlendirmeyi engeller.
     """
-    return bool(_tokens_of(question) & _FRESHNESS_TOKENS)
+    folded = _unquoted_question(question)
+    if _LOCAL_RESEARCH_SCOPE.search(folded) or _ARTICLE_ATTRIBUTION.search(folded):
+        return False
+    return bool(_tokens_of(folded) & _FRESHNESS_TOKENS or _FRESHNESS_RELEASE.search(folded))
 
 
 def is_comparison_question(question: str) -> bool:
     """Soru karşılaştırma veya senaryoya uyarlama istiyor mu? (ölçüt 3)."""
-    return bool(_tokens_of(question) & _COMPARISON_TOKENS)
+    return bool(
+        _tokens_of(question) & _COMPARISON_TOKENS
+        or _APPLICATION_QUESTION.search(" ".join(_folded(question).split()))
+    )
 
 
 def references_article(question: str) -> bool:
@@ -337,8 +407,7 @@ def decide_mode(question: str, *, has_selection: bool, preference: ModePreferenc
         return AgentMode.ANALYSIS
     if is_comparison_question(question):
         return AgentMode.ANALYSIS
-    folded = _folded(question)
-    if any(signal in folded for signal in _ANALYSIS_SIGNALS):
+    if _ANALYSIS_REQUEST.search(_folded(question)):
         return AgentMode.ANALYSIS
     return AgentMode.FAST
 
@@ -370,8 +439,7 @@ def _intent_for(
 ) -> RunIntent:
     if mode is AgentMode.DEEP_RESEARCH:
         return RunIntent.RESEARCH
-    folded = _folded(question)
-    if has_selection or any(signal in folded for signal in _ANALYSIS_SIGNALS):
+    if has_selection or _ANALYSIS_REQUEST.search(_folded(question)):
         return RunIntent.EXPLAIN
     if is_comparison_question(question):
         return RunIntent.COMPARE
@@ -522,15 +590,20 @@ def parse_router_suggestion(text: str) -> RouterSuggestion | None:
 def profile_route_signal(context: ExecutionContext, *, profile_identity: ProfileIdentity | None = None) -> str | None:
     """Who am I profil rotasının gerekçesi; profil rotası değilse ``None``.
 
-    Sıra: açık ``who_am_i`` konusu (koşulsuz) → kişisel bağlam / açık makale
-    göndermesi (profil sınıflamasını ezer) → AUTO ziyaretçi-kimliği
-    belirsizliği → blog sahibi + biyografi/proje terimi. İş birliği sinyali
-    A9 akışında kalır; v1 run'larda A9 proje/öneri sınıflaması korunur.
+    Açık ``who_am_i`` konusu koşulsuz profil rotasıdır. Kişisel bağlam ve açık
+    makale göndermesi profil eşleşmesinden önce gelir. Açıkça blog sahibinin özel
+    bilgisi istendiğinde profil gizlilik denetimi uygulanır. Sonraki sinyaller
+    AUTO ziyaretçi-kimliği belirsizliği ve blog sahibi + biyografi/proje terimidir.
     """
     if context.conversation_topic is ConversationTopic.WHO_AM_I:
         return WHO_AM_I_REASON
     question = context.question
-    if references_personal_context(question) or references_article(question):
+    if references_personal_context(question):
+        return None
+    if references_article(question) and not (
+        mentions_owner(question, allow_weak=False, identity=profile_identity)
+        and has_profile_privacy_signal(question, identity=profile_identity)
+    ):
         return None
     if is_visitor_identity_question(question):
         return VISITOR_IDENTITY_ROUTE_REASON
@@ -597,6 +670,23 @@ def _rule_decision(
     question = context.question
     has_selection = context.selected_text is not None
     article_bound = bool(context.article_id or context.article_snapshot)
+    if not article_bound and mode is AgentMode.DEEP_RESEARCH and context.mode_preference is ModePreference.AUTO:
+        clarification_question = (
+            "Derin araştırma için bir makale gerekli. Makale bağlamını ekleyip sorunuzu yeniden gönderebilir misiniz?"
+            if context.language.casefold().startswith("tr")
+            else "Deep research requires an article. Could you add the article context and resend your question?"
+        )
+        return RouteDecision(
+            run_id=context.run_id,
+            selected_mode=AgentMode.FAST,
+            intent=RunIntent.GENERAL,
+            source_scope=SourceScope.GENERAL,
+            needs_clarification=True,
+            clarification_question=clarification_question,
+            brief_reason=RESEARCH_ARTICLE_REQUIRED_REASON,
+            budget_profile_id=context.budget_profile.name,
+            decided_at=datetime.now(timezone.utc),
+        )
     freshness = is_freshness_question(question)
     research = _has_research_signal(question)
     explicit_deep = context.mode_preference is ModePreference.DEEP_RESEARCH
@@ -621,7 +711,7 @@ def _rule_decision(
         reason = "çok bölümlü soru: birden fazla bölüm ilişkilendirilmeli"
     elif is_comparison_question(question):
         reason = "karşılaştırma/uyarlama sorusu"
-    elif any(signal in _folded(question) for signal in _ANALYSIS_SIGNALS):
+    elif _ANALYSIS_REQUEST.search(_folded(question)):
         reason = "açıklama/kod analizi sorusu"
     else:
         reason = "kısa ve tekil soru: doğrudan bilgi araması yeterli"

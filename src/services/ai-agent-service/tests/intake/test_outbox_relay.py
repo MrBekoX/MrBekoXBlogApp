@@ -142,7 +142,9 @@ def test_claim_lease_prevents_double_claim(store: Any, intake: Any) -> None:
     assert len(first_batch) == 1
     assert second_batch == []  # lease tutuluyor: aynı kayıt ikinci relay'e düşmez
 
-    run(store.record_outbox_failure(first_batch[0]["outbox_id"], "test hatası"))
+    first_claim = first_batch[0]
+    assert run(store.record_outbox_failure(first_claim["outbox_id"], "test hatası",
+                                           publish_attempts=first_claim["publish_attempts"]))
 
     # Lease bırakıldı (failure kaydı claim'i temizler): tekrar alınabilir.
     async def _reclaim() -> Any:

@@ -106,6 +106,22 @@ def test_article_reference_keeps_article_flow_even_with_author_mention() -> None
     assert decision.intent is not RunIntent.PROFILE
 
 
+@pytest.mark.parametrize(
+    "question",
+    [
+        "Bu makalede blog sahibinin telefon numarasını araştır.",
+        "Bu makalede Sample Author'ın telefon numarasını resmî kaynaklara dayanarak doğrula.",
+    ],
+)
+def test_auto_research_with_an_article_reference_preserves_owner_privacy(question: str) -> None:
+    decision = decide(question, article_id="post-1")
+
+    assert decision.selected_mode is AgentMode.FAST
+    assert decision.intent is RunIntent.PROFILE
+    assert decision.source_scope is SourceScope.PROFILE
+    assert decision.needs_web is False
+
+
 @pytest.mark.parametrize("question", [
     "Bu yazıdaki Claude Code Plan Mode ne işe yarıyor? Resmî Claude Code belgelerine dayanarak açıkla.",
     "Bu yazıda Claude Code Plan Mode nasıl çalışıyor? Resmî belgelere dayanarak açıkla.",

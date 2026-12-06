@@ -636,6 +636,9 @@ function TurnResult({
   }
 
   const citations = Array.isArray(result.citations) ? result.citations : [];
+  if (turn.phase === 'failed' && !result.answer && !result.report && !result.unresolvedQuestion && citations.length === 0) {
+    return turn.status?.isProvisionalTerminal ? null : <p className="text-sm text-red-400">{t.statusFailed}</p>;
+  }
   return (
     <div className="space-y-3 border-t border-ide-border pt-2">
       {result.answer && (

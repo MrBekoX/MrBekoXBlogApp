@@ -10,7 +10,7 @@ from agent_core.checkpoint.models import CheckpointKind
 from agent_core.checkpoint.resume import save_checkpoint
 from agent_core.entrypoints import PreparedRun
 from agent_core.errors import AgentErrorCode, PortError
-from agent_core.models import AgentOutcome, RunStatus, SourceScope
+from agent_core.models import AgentOutcome, RunStatus, SourceScope, UsageRecord
 from conftest import make_context, make_route, make_usage
 from messaging.job_store import ClaimedJob, TerminalWriteResult
 from messaging.worker import ExecutionDependencies, ExecutionWorker, WorkerSettings, stable_execution_id
@@ -34,6 +34,10 @@ class RecordingStore:
         self.writes.append((result, outbox_event))
         return TerminalWriteResult(outcome="failed")
 
+    async def complete_job(self, run_id, result, fencing_token, *, outbox_event):
+        self.writes.append((result, outbox_event))
+        return TerminalWriteResult(outcome="completed")
+
 
 class FixtureCheckpoints:
     def __init__(self):
@@ -48,10 +52,12 @@ class FixtureCheckpoints:
         return self.latest
 
 
-def make_claimed(*, recovered, deadline_after=0.5):
+def make_claimed(*, recovered, deadline_after=0.5, article=None):
     started_at = datetime.now(timezone.utc)
     deadline_at = started_at + timedelta(seconds=deadline_after)
     payload = make_execution_payload()
+    if article is not None:
+        payload.update(article)
     envelope = make_envelope_for(
         str(uuid4()), str(uuid4()), str(uuid4()), payload, deadline_at=deadline_at,
     )
@@ -61,6 +67,86 @@ def make_claimed(*, recovered, deadline_after=0.5):
         queue_class="fast", deadline_at=deadline_at, execution_attempt=2 if recovered else 1,
         fencing_token=7, accepted_at=started_at, started_at=started_at, recovered=recovered,
     )
+
+
+@pytest.mark.parametrize("recovered", [False, True], ids=["unbound-command", "old-general-plan"])
+def test_article_only_worker_rejects_unbound_commands_and_nonarticle_checkpoints(recovered):
+    async def scenario():
+        store = RecordingStore()
+        checkpoints = FixtureCheckpoints()
+        worker = ExecutionWorker(
+            store, ExecutionDependencies(model=object(), retriever=object(), article_only=True),
+            settings=WorkerSettings(worker_id="article-only-test"), checkpoint_store=checkpoints,
+        )
+        article = {"article_id": str(uuid4()), "article_revision": 1, "article_content_hash": "0" * 64}
+        claimed = make_claimed(recovered=recovered, deadline_after=20, article=article if recovered else None)
+        if recovered:
+            execution_id = stable_execution_id(claimed.run_id)
+            prepared = PreparedRun(
+                context=make_context(run_id=claimed.run_id, conversation_id=claimed.conversation_id, **article),
+                route=make_route(run_id=claimed.run_id, source_scope=SourceScope.GENERAL),
+                prepared_at=claimed.started_at, execution_id=execution_id,
+            )
+            await save_checkpoint(
+                checkpoints, run_id=claimed.run_id, execution_id=execution_id,
+                kind=CheckpointKind.PREPARED, payload=prepared.model_dump_json().encode(),
+            )
+
+        result = await worker.execute_claimed(claimed)
+
+        assert result.action == "failed"
+        [(record, event)] = store.writes
+        assert record["error_code"] == "validation_error"
+        assert event.message_type == "agent.run.failed"
+        assert event.payload["error_code"] == "validation_error"
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("recovered", [False, True], ids=["new-job", "legacy-article-checkpoint"])
+def test_out_of_scope_question_returns_canned_answer_before_mode_selection(monkeypatch, recovered):
+    async def scenario():
+        store = RecordingStore()
+        checkpoints = FixtureCheckpoints()
+        worker = ExecutionWorker(
+            store, ExecutionDependencies(model=object(), retriever=object(), article_only=True),
+            settings=WorkerSettings(worker_id="article-only-test"), checkpoint_store=checkpoints,
+        )
+        article = {"article_id": str(uuid4()), "article_revision": 1, "article_content_hash": "0" * 64}
+        claimed = make_claimed(recovered=recovered, deadline_after=20, article=article)
+        if recovered:
+            execution_id = stable_execution_id(claimed.run_id)
+            prepared = PreparedRun(
+                context=make_context(run_id=claimed.run_id, conversation_id=claimed.conversation_id,
+                                     question=claimed.payload["question"], **article),
+                route=make_route(run_id=claimed.run_id, source_scope=SourceScope.ARTICLE),
+                prepared_at=claimed.started_at, execution_id=execution_id,
+            )
+            await save_checkpoint(
+                checkpoints, run_id=claimed.run_id, execution_id=execution_id,
+                kind=CheckpointKind.PREPARED, payload=prepared.model_dump_json().encode(),
+            )
+
+        async def unrelated(context, **kwargs):
+            assert context.article_id == article["article_id"]
+            return False, UsageRecord(run_id=context.run_id, model_calls=1, recorded_at=claimed.started_at)
+
+        async def unexpected_route(*args, **kwargs):
+            pytest.fail("The worker must stop before choosing or running an article mode.")
+
+        monkeypatch.setattr("messaging.worker.check_article_question", unrelated, raising=False)
+        monkeypatch.setattr("messaging.worker.prepare_and_route", unexpected_route)
+        monkeypatch.setattr("messaging.worker.resume", unexpected_route)
+
+        result = await worker.execute_claimed(claimed)
+
+        assert result.action == "completed"
+        [(_, event)] = store.writes
+        assert event.message_type == "agent.run.completed"
+        assert event.payload["answer"] == "Sadece bu makale bağlamındaki sorulara cevap verebilirim."
+        assert event.payload["citations"] == []
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize("stage", ["route", "fresh", "checkpoint", "resume"])

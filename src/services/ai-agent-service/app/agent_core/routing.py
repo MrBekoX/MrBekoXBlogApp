@@ -659,12 +659,13 @@ def _profile_decision(context: ExecutionContext, reason: str) -> RouteDecision:
 
 
 def _rule_decision(
-    context: ExecutionContext, *, mode: AgentMode, profile_identity: ProfileIdentity | None = None
+    context: ExecutionContext, *, mode: AgentMode, profile_identity: ProfileIdentity | None = None,
+    article_only: bool = False,
 ) -> RouteDecision:
     """Kural tabanlı tam karar: 8 alan + sinyal gerekçesi."""
     # Who am I (additive): açık konu, ziyaretçi kimliği ve blog sahibi soruları
     # A5 açıklama/araştırma sinyallerinin ÖNÜNDE profil niyetidir.
-    profile_reason = profile_route_signal(context, profile_identity=profile_identity)
+    profile_reason = None if article_only else profile_route_signal(context, profile_identity=profile_identity)
     if profile_reason is not None:
         return _profile_decision(context, profile_reason)
     question = context.question
@@ -691,6 +692,8 @@ def _rule_decision(
     research = _has_research_signal(question)
     explicit_deep = context.mode_preference is ModePreference.DEEP_RESEARCH
     intent = _intent_for(question, has_selection=has_selection, mode=mode, article_bound=article_bound)
+    if article_only and intent in GUIDANCE_INTENTS:
+        intent = RunIntent.ARTICLE_QA
     # A9 (additive): rehberlik/iş birliği niyeti AUTO tercihte FAST'a sabitlenir —
     # onaylı kayıttan deterministik cevap; araştırma/analysis alt akışı gereksizdir.
     guidance_intent = intent in GUIDANCE_INTENTS
@@ -701,6 +704,8 @@ def _rule_decision(
         reason = f"kullanıcı tercihi: {context.mode_preference.value}"
     elif has_selection:
         reason = "seçili metin açıklaması"
+    elif article_only and (research or freshness):
+        reason = "soru makale kapsamındaki kanıtlarla ele alınacak"
     elif research:
         reason = "araştırma sinyali: alt sorular/çok aşamalı araştırma"
     elif freshness:
@@ -716,7 +721,7 @@ def _rule_decision(
     else:
         reason = "kısa ve tekil soru: doğrudan bilgi araması yeterli"
 
-    needs_clarification = references_personal_context(question)
+    needs_clarification = not article_only and references_personal_context(question)
     needs_web = mode is AgentMode.DEEP_RESEARCH and (explicit_deep or freshness or research)
     source_scope: SourceScope | None = None
     if needs_web:
@@ -743,6 +748,19 @@ def _rule_decision(
         budget_profile_id=context.budget_profile.name,
         decided_at=datetime.now(timezone.utc),
     )
+
+
+def require_article_request(context: ExecutionContext) -> None:
+    """Reject commands that lack a pinned article or request a disabled capability."""
+    if (
+        context.article_id is None
+        or context.article_revision is None
+        or context.article_content_hash is None
+        or context.conversation_topic is ConversationTopic.WHO_AM_I
+        or context.mode_preference is ModePreference.DEEP_RESEARCH
+    ):
+        raise PortError(AgentErrorCode.VALIDATION_ERROR, "The agent only accepts questions scoped to an article.",
+                        port="routing")
 
 
 def _merge_suggestion(
@@ -783,6 +801,7 @@ async def route_for_context(
     router_model: ModelProvider | None = None,
     cancel: CancellationToken | None = None,
     profile_identity: ProfileIdentity | None = None,
+    article_only: bool = False,
 ) -> RouteDecision:
     """``ExecutionContext`` için bir kez rota kararı üretir.
 
@@ -800,6 +819,12 @@ async def route_for_context(
         has_selection=context.selected_text is not None,
         preference=context.mode_preference,
     )
+    if article_only:
+        require_article_request(context)
+        if mode is AgentMode.DEEP_RESEARCH:
+            mode = AgentMode.ANALYSIS
+        return _rule_decision(context, mode=mode, article_only=True)
+
     decision = _rule_decision(context, mode=mode, profile_identity=profile_identity)
     # Profil rotası (who_am_i / sahip sorusu / ziyaretçi kimliği) kesin karardır.
     if (

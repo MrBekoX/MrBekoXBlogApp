@@ -103,12 +103,13 @@ public interface IAgentConversationHistoryComposer
         string ownerKey,
         Guid conversationId,
         string conversationTopic,
+        Guid? articleId = null,
         CancellationToken cancellationToken = default);
 }
 
 /// <summary>
-/// Aynı sahip + aynı konuşma + aynı konu için önceki completed/partially_completed turları
-/// TurnSequence sırasıyla derler. Her aday, GET/SignalR/replay ile AYNI sunum denetiminden
+/// Aynı sahip, konuşma ve konu için önceki completed/partially_completed turları derler.
+/// Makale turları için geçmiş aynı makaleyle sınırlıdır. Her aday, GET/SignalR/replay ile AYNI sunum denetiminden
 /// (<see cref="IAgentResultPresentationGuard"/>) geçer: eski/geri çekilmiş profil sürümüne dayanan,
 /// maskelenmiş veya yayından kalkmış makaleye dayanan cevaplar geçmişe DÖNMEZ. Başka sahibin
 /// veya başka konunun metni sorgu koşullarıyla dışarıda kalır.
@@ -124,12 +125,14 @@ public sealed class AgentConversationHistoryComposer(
         string ownerKey,
         Guid conversationId,
         string conversationTopic,
+        Guid? articleId = null,
         CancellationToken cancellationToken = default)
     {
         var rows = await dbContext.AgentRuns
             .AsNoTracking()
             .Where(r => r.ConversationId == conversationId
                         && r.OwnerKey == ownerKey
+                        && (articleId == null || r.ArticleId == articleId)
                         && (r.Status == AgentRunStatus.Completed || r.Status == AgentRunStatus.PartiallyCompleted)
                         && r.ResultJson != null)
             .OrderByDescending(r => r.TurnSequence)

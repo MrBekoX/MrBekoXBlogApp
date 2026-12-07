@@ -20,7 +20,7 @@ export const AGENT_SERVER_LANG: AgentLang = 'tr';
 
 const tr = {
   panelTitle: 'Bu yazıya sorun',
-  panelDescription: 'Makale bağlamında soru cevap, özet ve derin araştırma.',
+  panelDescription: 'Yalnızca bu yazının içeriğine dayanarak yanıt verir.',
   questionLabel: 'Sorunuz',
   questionPlaceholder: 'Bu yazıdaki ana fikir nedir? Belirli bir kod bloğunu açıkla...',
   includeArticleContext: 'Makale bağlamını açıkça dahil et',
@@ -98,6 +98,7 @@ const tr = {
   suggestionCode: 'Kod örneğini açıkla',
   newContent: 'Yeni içerik',
   cancelRequestedNote: 'İptal talebiniz iletildi; çalışma sonlanınca bildirilecek.',
+  cancelWaitingArticleRun: 'Yeni bir soru sormak için bekleyen çalışmayı iptal edin.',
   retryFailed: 'Son soruyu tekrar gönder',
   a11yStepStarted: 'Adım başladı',
   a11yNewSteps: 'Yeni işlem adımları var',
@@ -139,7 +140,7 @@ export type AgentTexts = { [K in keyof typeof tr]: string };
 
 const en: AgentTexts = {
   panelTitle: 'Ask about this article',
-  panelDescription: 'Question answering in article context, summaries and deep research.',
+  panelDescription: 'Answers use only the content of this article.',
   questionLabel: 'Your question',
   questionPlaceholder: 'What is the main idea? Explain a specific code block...',
   includeArticleContext: 'Explicitly include article context',
@@ -216,6 +217,7 @@ const en: AgentTexts = {
   suggestionCode: 'Explain the code sample',
   newContent: 'New content',
   cancelRequestedNote: 'Your cancellation request was sent; you will be notified when the run ends.',
+  cancelWaitingArticleRun: 'Cancel the waiting run to ask a new question.',
   retryFailed: 'Resend the last question',
   a11yStepStarted: 'Step started',
   a11yNewSteps: 'New processing steps available',

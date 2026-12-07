@@ -221,6 +221,54 @@ public class AgentWhoAmIAcceptanceTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task V2_Article_Follow_Up_Uses_Only_Turns_From_The_Current_Article()
+    {
+        var author = await _fixture.SeedUserAsync();
+        var article = await _fixture.SeedPostAsync(author.Id, "Current article", PostStatus.Published);
+        var other = await _fixture.SeedPostAsync(author.Id, "Other article", PostStatus.Published);
+        var handler = CreateHandler(null, 2);
+        var sameArticle = await handler.Handle(Request("auto", "article-history-1") with
+        {
+            ArticleId = article.Id, Question = "Same article question",
+        }, CancellationToken.None);
+        Assert.True(sameArticle.IsSuccess, sameArticle.ErrorDetail?.ToString());
+        var conversation = sameArticle.Value!.ConversationId;
+        var otherArticle = await handler.Handle(Request("auto", "article-history-2", conversation) with
+        {
+            ArticleId = other.Id, Question = "Other article question",
+        }, CancellationToken.None);
+        var unbound = await handler.Handle(Request("auto", "article-history-3", conversation) with
+        {
+            Question = "Unbound legacy question",
+        }, CancellationToken.None);
+        Assert.True(otherArticle.IsSuccess, otherArticle.ErrorDetail?.ToString());
+        Assert.True(unbound.IsSuccess, unbound.ErrorDetail?.ToString());
+
+        await using (var context = _fixture.CreateContext())
+        {
+            foreach (var run in await context.AgentRuns.Where(r => r.ConversationId == conversation).ToListAsync())
+            {
+                run.Status = AgentRunStatus.Completed;
+                run.TerminalAt = DateTime.UtcNow;
+                run.ResultJson = JsonSerializer.Serialize(new { answer = $"Answer to {run.Question}" });
+            }
+            await context.SaveChangesAsync();
+        }
+
+        var followUp = await CreateHandler(null, 2).Handle(Request("auto", "article-history-4", conversation) with
+        {
+            ArticleId = article.Id, Question = "Follow up for the current article",
+        }, CancellationToken.None);
+        Assert.True(followUp.IsSuccess, followUp.ErrorDetail?.ToString());
+        await using var verify = _fixture.CreateContext();
+        var outbox = await verify.OutboxMessages.AsNoTracking().SingleAsync(m => m.RunId == followUp.Value!.RunId);
+        Assert.True(new AgentContractValidator().TryValidateAs<AgentExecutionRequestedV2>(
+            outbox.EnvelopeJson, out _, out var payload, out var error), error?.ToString());
+        Assert.Equal(["Same article question", "Answer to Same article question"],
+            payload!.ConversationHistory!.Select(turn => turn.Content));
+    }
+
+    [Fact]
     public async Task V2_History_Skips_Turns_From_A_Stale_Profile_Revision()
     {
         var first = await CreateHandler(null, 2).Handle(Request("who_am_i", "s-1"), CancellationToken.None);

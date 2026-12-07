@@ -137,7 +137,7 @@ export function validateRestoredRun(
     if (runArticleId) return { ok: false, reason: 'article_mismatch' };
     return { ok: true };
   }
-  if (runArticleId && (!scope.articleId || !sameId(runArticleId, scope.articleId))) {
+  if (!sameId(runArticleId, scope.articleId ?? '')) {
     return { ok: false, reason: 'article_mismatch' };
   }
   return { ok: true };

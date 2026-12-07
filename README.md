@@ -17,7 +17,7 @@ A modern, full-stack blog platform with AI-powered content assistance, autonomou
   - SEO description and keyword extraction
   - Sentiment analysis and reading time calculation
   - Geographic content optimization
-- **Bounded AI Agent**: Versioned background runs, grounded answers, research and explicit collaboration approval
+- **Article AI Agent**: Versioned background runs with article relevance checks and grounded answers
 - **Hybrid Article Retrieval**: BM25 + real embedding similarity over PostgreSQL snapshots
 - **Real-time Features**: SignalR public-cache invalidation and owner-admitted agent run metadata
 - **Chat System**: AI-powered chat with RAG context, abuse protection, and session memory
@@ -137,11 +137,10 @@ worker durably accepts the command, leases a job, routes it, executes bounded
 model/tool calls and publishes versioned progress/terminal events. The API projects
 these events and provides SignalR plus authoritative GET/replay recovery to the browser.
 
-Article QA/analysis use published snapshots. Who am I uses a pinned canonical profile;
-profile execution has no web tool capability. Research uses explicitly configured
-restricted web tools. Collaboration persists `needs_input` state and accepts only
-backend-validated action results after user approval. Optional project/catalogue
-guidance requires an authoritative source; a missing source is not replaced with sample data.
+The public Agent checks each question against the current published article before
+selecting Fast or Analysis. Unrelated questions receive a short scope notice. Related
+questions use the same pinned article revision for retrieval and answer verification.
+The public worker does not run web search, profile chat, or general conversation.
 
 | State | Owner / persistence | Guarantee |
 | --- | --- | --- |

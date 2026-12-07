@@ -60,6 +60,32 @@ def test_explicit_deep_research_preference_keeps_web_flag() -> None:
     assert decision.source_scope is SourceScope.ARTICLE_AND_WEB
 
 
+@pytest.mark.parametrize(("question", "expected_mode"), [
+    ("Bir Python fonksiyonu yaz. Girdi doğrulamasını açıkla ve sınır durumları için test örnekleri ver.",
+     AgentMode.ANALYSIS),
+    ("Resmî Claude Code belgelerine göre Mods özelliğinin kapsamı nedir?", AgentMode.ANALYSIS),
+    ("Bana bir makale öner.", AgentMode.FAST),
+    ("Ben kimim?", AgentMode.FAST),
+])
+def test_article_only_routing_uses_the_article_and_never_enables_web(question, expected_mode) -> None:
+    context = make_context(question=question, article_id="post-1", article_revision=1,
+                           article_content_hash="0" * 64)
+    decision = run(route_for_context(context, article_only=True))
+
+    assert decision.selected_mode is expected_mode
+    assert decision.source_scope is SourceScope.ARTICLE
+    assert decision.intent in (RunIntent.ARTICLE_QA, RunIntent.COMPARE, RunIntent.EXPLAIN)
+    assert not decision.needs_web
+    assert not decision.needs_clarification
+
+
+def test_article_only_routing_requires_a_pinned_article() -> None:
+    with pytest.raises(PortError) as error:
+        run(route_for_context(make_context(), article_only=True))
+
+    assert error.value.code is AgentErrorCode.VALIDATION_ERROR
+
+
 # --- Kabul: kısa karmaşık soru (çok bölümlü → analysis) ---
 
 def test_short_complex_multi_part_question_routes_to_analysis() -> None:

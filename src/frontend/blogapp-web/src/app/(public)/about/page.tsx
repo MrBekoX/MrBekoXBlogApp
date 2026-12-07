@@ -3,7 +3,6 @@ import Link from 'next/link';
 import { ArrowLeft, ExternalLink } from 'lucide-react';
 import { fetchAuthorProfile } from '@/lib/server-api';
 import { SITE_URL } from '@/lib/site-config';
-import { ProfileAgentPanel } from '@/components/agent/profile-agent-panel';
 import { ProfileMarkdown } from '@/components/profile/profile-markdown';
 import { BreadcrumbSchema } from '@/components/seo/breadcrumb-schema';
 import { githubProfile, githubProjectGroups } from './github-projects';
@@ -139,15 +138,6 @@ export default async function AboutPage() {
           </details>
         )}
       </section>
-
-      {profile && summary && (
-        <details className="mb-8 rounded border border-ide-border/60 bg-black/20">
-          <summary className="cursor-pointer px-4 py-3 text-sm text-gray-300 hover:text-ide-primary">
-            Profil asistanı
-          </summary>
-          <ProfileAgentPanel profileId={profile.profileId} />
-        </details>
-      )}
 
       <BreadcrumbSchema
         items={[

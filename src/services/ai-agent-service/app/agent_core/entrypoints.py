@@ -248,6 +248,7 @@ async def prepare_and_route(
     checkpoint: CheckpointStore | None = None,
     execution_id: str | None = None,
     profile_identity: ProfileIdentity | None = None,
+    article_only: bool = False,
 ) -> PreparedRun:
     """Hazırlık ve mod seçimi; rota kararı bir kez üretilir.
 
@@ -282,7 +283,10 @@ async def prepare_and_route(
             f"makale bağlamı doğrulandı: {context.article_id}",
         )
 
-    route = await route_for_context(context, router_model=router_model, cancel=cancel, profile_identity=profile_identity)
+    route = await route_for_context(
+        context, router_model=router_model, cancel=cancel, profile_identity=profile_identity,
+        article_only=article_only,
+    )
     await _publish(
         progress, context.run_id, ProgressKind.MODE_SELECTED,
         f"mod seçildi: {route.selected_mode.value} ({route.brief_reason})",

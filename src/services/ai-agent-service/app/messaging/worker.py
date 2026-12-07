@@ -78,6 +78,8 @@ from typing import Any
 from agent_core.checkpoint.resume import load_resume_payload
 from agent_core.checkpoint.store import FileCheckpointStore
 from agent_core.budget.embedding import embedding_budget_scope
+from agent_core.budget.policy import BudgetPolicy
+from agent_core.budget.store import PolicyBudgetStore
 from agent_core.collab.models import CollabStage
 from agent_core.collab.runner import reconcile_resolved_collaboration
 from agent_core.telemetry import set_span_attributes, trace_operation
@@ -104,6 +106,7 @@ from agent_core.models import (
     RunStatus,
     SourceReference,
     SourceScope,
+    UsageRecord,
 )
 from agent_core.ports import (
     BudgetStore,
@@ -114,6 +117,8 @@ from agent_core.ports import (
     ProgressSink,
 )
 from agent_core.ports.checkpoint import CheckpointStore as CheckpointStorePort
+from agent_core.qa.scope import check_article_question
+from agent_core.routing import require_article_request
 
 from pydantic import ValidationError
 
@@ -160,12 +165,18 @@ __all__ = [
     "ExecutionDependencies",
     "CycleResult",
     "WORKER_ERROR_CODE",
+    "article_run_budget_policy",
 ]
 
 logger = logging.getLogger(__name__)
 
 #: Recovery sınırını aşan işlerin kapatma kodu (fail_expired_jobs_beyond_attempts).
 WORKER_ERROR_CODE = "provider_error"
+
+
+def article_run_budget_policy(profile: BudgetProfile) -> BudgetPolicy:
+    # Scope check (2), QA (3), and at most one analysis upgrade (9).
+    return BudgetPolicy.from_budget_profile(profile, max_tool_attempts=max(profile.max_tool_calls, 14))
 
 
 @asynccontextmanager
@@ -254,6 +265,7 @@ class ExecutionDependencies:
     profile_knowledge: Any | None = None
     profile_retriever: Any | None = None
     budget_factory: Callable[[ExecutionContext, int], BudgetStore] | None = None
+    article_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -609,6 +621,18 @@ def planned_source_scope(prepared: PreparedRun) -> SourceScope:
     return SourceScope.GENERAL
 
 
+def _include_article_scope_usage(outcome: AgentOutcome, scope_usage: UsageRecord) -> AgentOutcome:
+    usage = outcome.usage
+    return outcome.model_copy(update={"usage": usage.model_copy(update={
+        "model_calls": usage.model_calls + scope_usage.model_calls,
+        "prompt_tokens": usage.prompt_tokens + scope_usage.prompt_tokens,
+        "completion_tokens": usage.completion_tokens + scope_usage.completion_tokens,
+        "total_tokens": usage.total_tokens + scope_usage.total_tokens,
+        "tool_calls": usage.tool_calls + scope_usage.tool_calls,
+        "duration_seconds": usage.duration_seconds + scope_usage.duration_seconds,
+    })})
+
+
 def is_profile_bound(context: ExecutionContext, intent: RunIntent | None) -> bool:
     """Profil (Who am I) korumaları uygulanır mı: açık who_am_i konusu veya PROFILE niyeti."""
 
@@ -819,6 +843,10 @@ class ExecutionWorker:
             # yürütme başlamaz (ne taze yol ne checkpoint resume).
             self._ensure_execution_allowed(payload_model)
             context = self._build_context(payload_model, claimed)
+            if self._deps.article_only:
+                require_article_request(context)
+                if self._deps.retriever is None:
+                    raise PortError(AgentErrorCode.CONFIG_ERROR, "Article retrieval is unavailable.", port="worker")
 
             metered = _MeteredModel(self._deps.model)
             sink = _WorkerProgressSink(
@@ -844,10 +872,19 @@ class ExecutionWorker:
                 collab_input=collab_input,
                 validated_result=validated_result,
                 route_state=route_state,
+                article_context=context if self._deps.article_only else None,
             )
             if isinstance(resumed, CycleResult):
                 return resumed
             outcome = resumed
+            scope_usage: UsageRecord | None = None
+            article_budget: BudgetStore | None = None
+
+            if outcome is None and self._deps.article_only:
+                article_budget = self._article_budget_for(context, claimed.fencing_token)
+                scope_usage, outcome = await self._check_article_scope(
+                    claimed, context, model=metered, budget=article_budget, cancel=cancel,
+                )
 
             if outcome is None:
                 # Taze yürütme: hazırlık + rota (router kararı çekirdekte üretilir).
@@ -859,7 +896,8 @@ class ExecutionWorker:
                         cancel=cancel,
                         checkpoint=self._checkpoint_for(claimed),
                         execution_id=stable_execution_id(run_id),
-                        profile_identity=self._profile_identity(context),
+                        profile_identity=None if self._deps.article_only else self._profile_identity(context),
+                        article_only=self._deps.article_only,
                     )
                 route_state["intent"] = prepared.route.intent
                 if is_profile_bound(prepared.context, prepared.route.intent):
@@ -904,7 +942,10 @@ class ExecutionWorker:
                         cancel=cancel,
                         collab_input=collab_input,
                         validated_result=validated_result,
+                        article_budget=article_budget,
                     )
+                if scope_usage is not None:
+                    outcome = _include_article_scope_usage(outcome, scope_usage)
 
             # Lease bu yürütme sırasında kaybedildiyse SONUÇ NE OLURSA OLSUN
             # yazılmaz: iş yeni denemenin; terminal onun hakkıdır.
@@ -1023,6 +1064,7 @@ class ExecutionWorker:
         collab_input: Any | None = None,
         validated_result: Any | None = None,
         route_state: dict[str, Any] | None = None,
+        article_context: ExecutionContext | None = None,
     ) -> "AgentOutcome | CycleResult | None":
         """Checkpoint'i arar; bulunursa A8 ``resume`` ile devam ettirir.
 
@@ -1077,6 +1119,21 @@ class ExecutionWorker:
                 error_code=AgentErrorCode.VALIDATION_ERROR,
                 error_message="Kaydedilmiş checkpoint çalıştırma sözleşmesine uymuyor.",
             )
+        if article_context is not None and (
+            stored.context.article_id != article_context.article_id
+            or stored.context.article_revision != article_context.article_revision
+            or stored.context.article_content_hash != article_context.article_content_hash
+            or stored.context.question != article_context.question
+            or stored.route.source_scope not in (None, SourceScope.ARTICLE)
+            or stored.route.intent not in (RunIntent.ARTICLE_QA, RunIntent.SUMMARIZE, RunIntent.EXPLAIN, RunIntent.COMPARE)
+            or stored.route.selected_mode is AgentMode.DEEP_RESEARCH
+            or stored.route.needs_web
+            or stored.route.needs_clarification
+        ):
+            return await self._fail_now(
+                claimed, error_code=AgentErrorCode.VALIDATION_ERROR,
+                error_message="The saved plan is outside the article scope.",
+            )
         if route_state is not None:
             route_state["intent"] = stored.route.intent
         if is_profile_bound(stored.context, stored.route.intent):
@@ -1127,10 +1184,20 @@ class ExecutionWorker:
                 cancel.raise_if_cancelled()
             return reconcile_resolved_collaboration(stored.context, stored.route, stored.collab_state)
 
-        budget = self._budget_for(stored.context, claimed.fencing_token)
+        scope_usage = None
+        if article_context is None:
+            budget = self._budget_for(stored.context, claimed.fencing_token)
+        else:
+            budget = self._article_budget_for(article_context, claimed.fencing_token)
+            # Recheck pinned evidence before resuming an article plan, including older checkpoints.
+            scope_usage, refusal = await self._check_article_scope(
+                claimed, article_context, model=metered, budget=budget, cancel=cancel,
+            )
+            if refusal is not None:
+                return refusal
         with embedding_budget_scope(stored.context.run_id, budget):
             async with _job_execution_window(claimed.deadline_at):
-                return await resume(
+                outcome = await resume(
                     ResumeRequest(
                         run_id=claimed.run_id,
                         execution_id=execution_id,
@@ -1153,6 +1220,39 @@ class ExecutionWorker:
                     profile_knowledge=self._deps.profile_knowledge,
                     profile_retriever=self._deps.profile_retriever,
                 )
+        return _include_article_scope_usage(outcome, scope_usage) if scope_usage is not None else outcome
+
+    async def _check_article_scope(
+        self,
+        claimed: ClaimedJob,
+        context: ExecutionContext,
+        *,
+        model: ModelProvider,
+        budget: BudgetStore,
+        cancel: CancellationToken,
+    ) -> tuple[UsageRecord, AgentOutcome | None]:
+        with embedding_budget_scope(context.run_id, budget):
+            async with _job_execution_window(claimed.deadline_at):
+                related, usage = await check_article_question(
+                    context, model=model, retriever=self._deps.retriever,
+                    content=self._deps.content, budget=budget, cancel=cancel,
+                )
+        if related:
+            return usage, None
+        answer = (
+            "Sadece bu makale bağlamındaki sorulara cevap verebilirim."
+            if context.language.casefold().startswith("tr")
+            else "I can only answer questions about this article."
+        )
+        return usage, AgentOutcome(
+            # The terminal wire schema requires a mode even when no mode ran.
+            selected_mode=AgentMode.FAST,
+            status=RunStatus.COMPLETED,
+            answer=answer,
+            source_scope=SourceScope.GENERAL,
+            run_intent=RunIntent.ARTICLE_QA,
+            usage=usage,
+        )
 
     async def _execute_prepared(
         self,
@@ -1164,8 +1264,9 @@ class ExecutionWorker:
         cancel: _WorkerCancel,
         collab_input: Any | None = None,
         validated_result: Any | None = None,
+        article_budget: BudgetStore | None = None,
     ) -> AgentOutcome:
-        budget = self._budget_for(prepared.context, claimed.fencing_token)
+        budget = article_budget if article_budget is not None else self._budget_for(prepared.context, claimed.fencing_token)
         with embedding_budget_scope(prepared.context.run_id, budget):
             return await execute_plan(
                 prepared,
@@ -1192,6 +1293,12 @@ class ExecutionWorker:
         if self._deps.budget_factory is not None:
             return self._deps.budget_factory(context, fencing_token)
         return self._deps.budget
+
+    def _article_budget_for(self, context: ExecutionContext, fencing_token: int) -> BudgetStore:
+        budget = self._budget_for(context, fencing_token)
+        if budget is None:
+            return PolicyBudgetStore(article_run_budget_policy(context.budget_profile))
+        return budget
 
     def _checkpoint_for(self, claimed: ClaimedJob) -> CheckpointStorePort:
         if self._deps.checkpoint_factory is not None:

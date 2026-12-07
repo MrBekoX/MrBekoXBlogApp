@@ -1,12 +1,10 @@
 using System.Text;
+using BlogApp.Core.Application.Common.Errors;
 using BlogApp.Core.Application.Common.Models;
 using BlogApp.Core.Application.Features.AgentFeature.Commands.AcceptAgentRunCommand;
 using BlogApp.Core.Application.Features.AgentFeature.Commands.CancelAgentRunCommand;
 using BlogApp.Core.Application.Features.AgentFeature.Commands.RecordAgentFeedbackCommand;
-using BlogApp.Core.Application.Features.AgentFeature.Commands.RequestCollaborationResumeCommand;
 using BlogApp.Core.Application.Features.AgentFeature.Commands.ResumeAgentRunCommand;
-using BlogApp.Core.Application.Features.AgentFeature.Commands.SubmitCollaborationConfirmationCommand;
-using BlogApp.Core.Application.Features.AgentFeature.Collaboration;
 using BlogApp.Core.Application.Features.AgentFeature.Queries.GetAgentObservationsQuery;
 using BlogApp.Core.Application.Features.AgentFeature.Queries.GetAgentRunEventsQuery;
 using BlogApp.Core.Application.Features.AgentFeature.Queries.GetAgentRunQuery;
@@ -21,14 +19,14 @@ namespace BlogApp.Presentation.Api.Endpoints;
 
 /// <summary>
 /// B10 ziyaretçi agent endpoint'leri (plan tablosu, birebir):
-///   POST /api/v1/agent/messages            — doğrulanmış istek + outbox; 202 + run_id
-///   POST /api/v1/agent/research            — açık deep_research tercihiyle aynı kabul hattı
+///   POST /api/v1/agent/messages            — yayımlanmış makale sorusu + outbox; 202 + run_id
+///   POST /api/v1/agent/research            — makale dışı araştırma için 400
 ///   GET  /api/v1/agent/runs/{runId}        — sahiplik kontrolüyle durum + izin verilen sonuç
 ///   GET  /api/v1/agent/runs/{runId}/events — yetkili replay (JSON) / SSE
 ///   POST /api/v1/agent/runs/{runId}/cancel — cancel intent + outbox; "iptal isteniyor" kabul durumu
-///   POST /api/v1/agent/runs/{runId}/resume — beklenen input/proposal sürümünü doğrulayan devam
-///   POST /api/v1/agent/runs/{runId}/collaboration/confirmation — açık gönderim onayı (B9)
-///   POST /api/v1/agent/runs/{runId}/collaboration/resume — onaylı proposal için devam isteği (B9)
+///   POST /api/v1/agent/runs/{runId}/resume — eski devam işlemi için 400
+///   POST /api/v1/agent/runs/{runId}/collaboration/confirmation — eski iş birliği onayı için 400
+///   POST /api/v1/agent/runs/{runId}/collaboration/resume — eski iş birliği devamı için 400
 ///   POST /api/v1/agent/feedback            — run sahipliğiyle geri bildirim kaydı
 ///   GET  /api/v1/agent/admin/observations  — Admin rolüyle yönetim gözlemleri
 /// KURALLAR (plan B10): endpoint'ler Python'a HTTP çağrısı YAPMAZ — yazma komutları
@@ -53,29 +51,42 @@ public static class AgentEndpoints
         // ------------------------------------------------------- POST /messages
         group.MapPost("/messages", async (
             AgentMessageRequestBody body,
-            HttpContext httpContext,
             IMediator mediator,
             IAgentGuestSessionService guestSessions,
             CancellationToken cancellationToken) =>
         {
+            var topic = AgentConversationTopics.Normalize(body.ConversationTopic);
+            if (topic != AgentConversationTopics.Auto)
+            {
+                return InvalidArticleAdmission(nameof(body.ConversationTopic), "Makale soruları için Otomatik konuyu kullanın.");
+            }
+
+            var mode = string.IsNullOrWhiteSpace(body.ModePreference) ? "auto" : body.ModePreference.Trim().ToLowerInvariant();
+            if (mode is not ("auto" or "fast" or "analysis"))
+            {
+                return InvalidArticleAdmission(nameof(body.ModePreference), "Çalışma tercihi Otomatik, Hızlı veya Analiz olmalıdır.");
+            }
+
+            if (body.ArticleId is not { } articleId || articleId == Guid.Empty)
+            {
+                return InvalidArticleAdmission(nameof(body.ArticleId), "Agent’a soru sormak için bir makale seçin.");
+            }
+
             var guestSessionId = guestSessions.GetOrAssignGuestSessionId();
             var response = await mediator.Send(new AcceptAgentRunCommandRequest
             {
                 Question = body.Question,
                 Language = string.IsNullOrWhiteSpace(body.Language) ? "tr" : body.Language,
-                ModePreference = string.IsNullOrWhiteSpace(body.ModePreference)
-                    ? "auto"
-                    : body.ModePreference.Trim().ToLowerInvariant(),
+                ModePreference = mode,
                 BudgetProfile = string.IsNullOrWhiteSpace(body.BudgetProfile) ? "standard" : body.BudgetProfile,
-                ArticleId = body.ArticleId,
+                ArticleId = articleId,
                 SelectedText = body.SelectedText,
                 ConversationId = body.ConversationId,
                 IdempotencyKey = string.IsNullOrWhiteSpace(body.IdempotencyKey)
                     ? Guid.NewGuid().ToString("D")
                     : body.IdempotencyKey.Trim(),
                 GuestSessionId = guestSessionId,
-                // K1/K6: eksikse auto; trim + küçük harf. who_am_i kuralları doğrulayıcıdadır.
-                ConversationTopic = AgentConversationTopics.Normalize(body.ConversationTopic),
+                ConversationTopic = topic,
             }, cancellationToken);
 
             // 202 Accepted: iş kabul edildi (backend kaydı + outbox); yürütme
@@ -87,7 +98,7 @@ public static class AgentEndpoints
                 : response.ToHttpResult();
         })
         .WithName("PostAgentMessage")
-        .WithDescription("Makale/soruya agent işi kabulü; 202 + run_id (outbox hattı)")
+        .WithDescription("Yayımlanmış makale için agent işi kabulü; 202 + run_id (outbox hattı)")
         .Produces<ApiResponse<AgentRunAcceptedDto>>(202)
         .Produces<ApiResponse<AgentRunAcceptedDto>>(400)
         .Produces<ApiResponse<AgentRunAcceptedDto>>(401)
@@ -96,47 +107,12 @@ public static class AgentEndpoints
         .Produces<ApiResponse<AgentRunAcceptedDto>>(503);
 
         // ------------------------------------------------------- POST /research
-        group.MapPost("/research", async (
-            AgentResearchRequestBody body,
-            HttpContext httpContext,
-            IMediator mediator,
-            IAgentGuestSessionService guestSessions,
-            CancellationToken cancellationToken) =>
-        {
-            var guestSessionId = guestSessions.GetOrAssignGuestSessionId();
-            var response = await mediator.Send(new AcceptAgentRunCommandRequest
-            {
-                Question = body.Question,
-                Language = string.IsNullOrWhiteSpace(body.Language) ? "tr" : body.Language,
-                // Açık deep_research tercihi: aynı kabul hattı, mod tercihi sabit (plan satır 513).
-                ModePreference = "deep_research",
-                BudgetProfile = string.IsNullOrWhiteSpace(body.BudgetProfile) ? "standard" : body.BudgetProfile,
-                ArticleId = body.ArticleId,
-                SelectedText = body.SelectedText,
-                ConversationId = body.ConversationId,
-                IdempotencyKey = string.IsNullOrWhiteSpace(body.IdempotencyKey)
-                    ? Guid.NewGuid().ToString("D")
-                    : body.IdempotencyKey.Trim(),
-                GuestSessionId = guestSessionId,
-                // /research + who_am_i → 400 validation_error (profil konusu web araştırması başlatamaz).
-                ConversationTopic = AgentConversationTopics.Normalize(body.ConversationTopic),
-                IsResearchRequest = true,
-            }, cancellationToken);
-
-            return response.IsSuccess
-                ? Results.Accepted(
-                    $"/api/v1/agent/runs/{response.Value!.RunId:D}",
-                    ApiResponse<AgentRunAcceptedDto>.SuccessResult(response.Value))
-                : response.ToHttpResult();
-        })
+        group.MapPost("/research", () => InvalidArticleAdmission(nameof(AgentMessageRequestBody.ModePreference),
+            "Derin araştırma kullanılamıyor. Makale soruları için /messages uç noktasını kullanın."))
         .WithName("PostAgentResearch")
-        .WithDescription("Açık deep_research tercihiyle agent araştırma kabulü (aynı outbox hattı)")
-        .Produces<ApiResponse<AgentRunAcceptedDto>>(202)
-        .Produces<ApiResponse<AgentRunAcceptedDto>>(400)
-        .Produces<ApiResponse<AgentRunAcceptedDto>>(401)
-        .Produces<ApiResponse<AgentRunAcceptedDto>>(403)
-        .Produces<ApiResponse<AgentRunAcceptedDto>>(409)
-        .Produces<ApiResponse<AgentRunAcceptedDto>>(503);
+        .WithDescription("Derin araştırma kapalıdır. Makale soruları için /messages kullanılır.")
+        .Accepts<AgentResearchRequestBody>("application/json")
+        .Produces<ApiResponse<AgentRunAcceptedDto>>(400);
 
         // ------------------------------------------------- GET /runs/{runId}
         group.MapGet("/runs/{runId}", async (
@@ -244,41 +220,11 @@ public static class AgentEndpoints
         .Produces<ApiResponse<AgentRunCancelDto>>(404);
 
         // ------------------------------------------- POST /runs/{runId}/resume
-        group.MapPost("/runs/{runId}/resume", async (
-            string runId,
-            AgentResumeRequestBody? body,
-            HttpContext httpContext,
-            IMediator mediator,
-            IAgentGuestSessionService guestSessions,
-            CancellationToken cancellationToken) =>
-        {
-            if (!TryParseRunId(runId, out var parsedRunId))
-            {
-                return InvalidRunId<AgentRunResumeDto>();
-            }
-
-            var response = await mediator.Send(new ResumeAgentRunCommandRequest
-            {
-                RunId = parsedRunId,
-                ExpectedInputVersion = body?.ExpectedInputVersion,
-                ExpectedProposalVersion = body?.ExpectedProposalVersion,
-                GuestSessionId = guestSessions.GetOrAssignGuestSessionId(),
-            }, cancellationToken);
-
-            return response.IsSuccess
-                ? Results.Accepted(
-                    $"/api/v1/agent/runs/{parsedRunId:D}",
-                    ApiResponse<AgentRunResumeDto>.SuccessResult(response.Value!))
-                : response.ToHttpResult();
-        })
+        group.MapPost("/runs/{runId}/resume", (string runId) => LegacyAgentActionDisabled<AgentRunResumeDto>(runId))
         .WithName("ResumeAgentRun")
-        .WithDescription("Beklenen input/proposal sürümünü doğrulayan devam isteği (B9 sözleşmesi)")
-        .Produces<ApiResponse<AgentRunResumeDto>>(202)
-        .Produces<ApiResponse<AgentRunResumeDto>>(400)
-        .Produces<ApiResponse<AgentRunResumeDto>>(401)
-        .Produces<ApiResponse<AgentRunResumeDto>>(403)
-        .Produces<ApiResponse<AgentRunResumeDto>>(404)
-        .Produces<ApiResponse<AgentRunResumeDto>>(409);
+        .WithDescription("Makale hakkındaki takip soruları için /messages kullanılır.")
+        .Accepts<AgentResumeRequestBody>(isOptional: true, contentType: "application/json")
+        .Produces<ApiResponse<AgentRunResumeDto>>(400);
 
         // ----------------------------------------------------- POST /feedback
         group.MapPost("/feedback", async (
@@ -321,95 +267,20 @@ public static class AgentEndpoints
         .Produces<ApiResponse<AgentFeedbackDto>>(404);
 
         // --------------------- POST /runs/{runId}/collaboration/confirmation
-        group.MapPost("/runs/{runId}/collaboration/confirmation", async (
-            string runId,
-            AgentCollaborationConfirmationRequestBody body,
-            HttpContext httpContext,
-            IMediator mediator,
-            IAgentGuestSessionService guestSessions,
-            CancellationToken cancellationToken) =>
-        {
-            if (!TryParseRunId(runId, out var parsedRunId))
-            {
-                return InvalidRunId<AgentCollaborationConfirmationDto>();
-            }
-            if (!Guid.TryParseExact(body.ProposalId, "D", out var parsedProposalId))
-            {
-                return Results.Json(
-                    ApiResponse<AgentCollaborationConfirmationDto>.FailureResult(
-                        "proposal_id kanonik UUID olmalıdır."),
-                    statusCode: StatusCodes.Status400BadRequest);
-            }
-
-            var response = await mediator.Send(new SubmitCollaborationConfirmationRequest
-            {
-                RunId = parsedRunId,
-                ProposalId = parsedProposalId,
-                SubmittedContentHash = body.SubmittedContentHash,
-                EditedSummary = body.EditedSummary,
-                GuestSessionId = guestSessions.GetOrAssignGuestSessionId(),
-            }, cancellationToken);
-
-            return response.IsSuccess
-                ? Results.Accepted(
-                    $"/api/v1/agent/runs/{parsedRunId:D}",
-                    ApiResponse<AgentCollaborationConfirmationDto>.SuccessResult(
-                        ToConfirmationDto(parsedRunId, parsedProposalId, response.Value!)))
-                : response.ToHttpResult();
-        })
+        group.MapPost("/runs/{runId}/collaboration/confirmation",
+            (string runId) => LegacyAgentActionDisabled<AgentCollaborationConfirmationDto>(runId))
         .WithName("SubmitCollaborationConfirmation")
-        .WithDescription("Açık gönderim onayı (B9): proposal sürüm hash'i + sahiplik + süre doğrulaması; kabul AgentActionResultV1'i outbox'a yazar")
-        .Produces<ApiResponse<AgentCollaborationConfirmationDto>>(202)
-        .Produces<ApiResponse<AgentCollaborationConfirmationDto>>(400)
-        .Produces<ApiResponse<AgentCollaborationConfirmationDto>>(401)
-        .Produces<ApiResponse<AgentCollaborationConfirmationDto>>(403)
-        .Produces<ApiResponse<AgentCollaborationConfirmationDto>>(404)
-        .Produces<ApiResponse<AgentCollaborationConfirmationDto>>(409);
+        .WithDescription("İş birliği onayı kapalıdır.")
+        .Accepts<AgentCollaborationConfirmationRequestBody>("application/json")
+        .Produces<ApiResponse<AgentCollaborationConfirmationDto>>(400);
 
         // ---------------------------- POST /runs/{runId}/collaboration/resume
-        group.MapPost("/runs/{runId}/collaboration/resume", async (
-            string runId,
-            AgentCollaborationResumeRequestBody body,
-            HttpContext httpContext,
-            IMediator mediator,
-            IAgentGuestSessionService guestSessions,
-            CancellationToken cancellationToken) =>
-        {
-            if (!TryParseRunId(runId, out var parsedRunId))
-            {
-                return InvalidRunId<AgentCollaborationResumeDto>();
-            }
-            if (!Guid.TryParseExact(body.ProposalId, "D", out var parsedProposalId))
-            {
-                return Results.Json(
-                    ApiResponse<AgentCollaborationResumeDto>.FailureResult(
-                        "proposal_id kanonik UUID olmalıdır."),
-                    statusCode: StatusCodes.Status400BadRequest);
-            }
-
-            var response = await mediator.Send(new RequestCollaborationResumeRequest
-            {
-                RunId = parsedRunId,
-                ProposalId = parsedProposalId,
-                ExpectedContentHash = body.ExpectedContentHash,
-                GuestSessionId = guestSessions.GetOrAssignGuestSessionId(),
-            }, cancellationToken);
-
-            return response.IsSuccess
-                ? Results.Accepted(
-                    $"/api/v1/agent/runs/{parsedRunId:D}",
-                    ApiResponse<AgentCollaborationResumeDto>.SuccessResult(
-                        ToResumeDto(parsedRunId, parsedProposalId, response.Value!)))
-                : response.ToHttpResult();
-        })
+        group.MapPost("/runs/{runId}/collaboration/resume",
+            (string runId) => LegacyAgentActionDisabled<AgentCollaborationResumeDto>(runId))
         .WithName("RequestCollaborationResume")
-        .WithDescription("Onaylı iş birliği proposal'ı için devam isteği (B9): aynı onay için ikinci resume ÜRETİLMEZ (Duplicate)")
-        .Produces<ApiResponse<AgentCollaborationResumeDto>>(202)
-        .Produces<ApiResponse<AgentCollaborationResumeDto>>(400)
-        .Produces<ApiResponse<AgentCollaborationResumeDto>>(401)
-        .Produces<ApiResponse<AgentCollaborationResumeDto>>(403)
-        .Produces<ApiResponse<AgentCollaborationResumeDto>>(404)
-        .Produces<ApiResponse<AgentCollaborationResumeDto>>(409);
+        .WithDescription("İş birliği devamı kapalıdır.")
+        .Accepts<AgentCollaborationResumeRequestBody>("application/json")
+        .Produces<ApiResponse<AgentCollaborationResumeDto>>(400);
 
         // ------------------------------------------------ GET /admin/observations
         group.MapGet("/admin/observations", async (
@@ -552,33 +423,26 @@ public static class AgentEndpoints
         return Guid.TryParseExact(raw, "D", out runId);
     }
 
-    private static AgentCollaborationConfirmationDto ToConfirmationDto(
-        Guid runId, Guid proposalId, CollaborateSubmitResult result) =>
-        new(
-            runId,
-            proposalId,
-            Outcome: result.Outcome.ToString().ToLowerInvariant(),
-            Version: result.Version,
-            RegisteredAt: result.RegisteredAt,
-            RejectionReason: result.RejectionReason);
-
-    private static AgentCollaborationResumeDto ToResumeDto(
-        Guid runId, Guid proposalId, CollaborateResumeResult result) =>
-        new(
-            runId,
-            proposalId,
-            Outcome: result.Outcome.ToString().ToLowerInvariant(),
-            SentAt: result.SentAt,
-            RejectionReason: result.RejectionReason);
-
     private static IResult InvalidRunId<T>() =>
         Results.Json(
             ApiResponse<T>.FailureResult("run_id kanonik UUID olmalıdır."),
             statusCode: StatusCodes.Status400BadRequest);
+
+    private static IResult InvalidArticleAdmission(string field, string message) =>
+        Result<AgentRunAcceptedDto>.Failure(Error.Validation(new Dictionary<string, string[]>
+        {
+            [field] = [message],
+        })).ToHttpResult();
+
+    private static IResult LegacyAgentActionDisabled<T>(string runId) =>
+        TryParseRunId(runId, out _)
+            ? Result<T>.Failure(Error.Validation("Bu işlem kapalıdır. Makale hakkındaki takip soruları için /messages uç noktasını kullanın."))
+                .ToHttpResult()
+            : InvalidRunId<T>();
 }
 
 /// <summary>POST /messages gövdesi; alan adları istemciye camelCase olarak döner.
-/// <c>conversationTopic</c>: <c>auto</c> (varsayılan) | <c>who_am_i</c> (K1).</summary>
+/// Yayımlanmış makale kimliği ve <c>conversationTopic=auto</c> gerektirir.</summary>
 public sealed record AgentMessageRequestBody(
     string Question,
     string? Language,
@@ -590,8 +454,7 @@ public sealed record AgentMessageRequestBody(
     string? IdempotencyKey,
     string? ConversationTopic = null);
 
-/// <summary>POST /research gövdesi: mod tercihi deep_research sabittir (açık araştırma).
-/// <c>conversationTopic=who_am_i</c> burada reddedilir (400).</summary>
+/// <summary>Kapalı /research uç noktasının eski istemci gövdesi.</summary>
 public sealed record AgentResearchRequestBody(
     string Question,
     string? Language,

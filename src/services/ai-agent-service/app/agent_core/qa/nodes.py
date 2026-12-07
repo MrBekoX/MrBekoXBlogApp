@@ -37,6 +37,7 @@ from ..grounding import MAX_ARTICLE_PROMPT_CHARS, MAX_EVIDENCE_SOURCES, Groundin
 from ..models import (
     AgentMode,
     AgentOutcome,
+    ArticleSnapshot,
     DomainProgress,
     ExecutionContext,
     ProgressKind,
@@ -74,6 +75,7 @@ __all__ = [
     "make_generate",
     "make_retrieve",
     "make_validate",
+    "resolve_article_snapshot",
 ]
 
 ARTICLE_PROMPT_DATA_POLICY = (
@@ -90,8 +92,7 @@ _QA_SYSTEM_TEMPLATE = (
     "Sen makale sorularını yanıtlayan bir asistansın.\n"
     "Cevabını yalnızca context alanındaki makale bölümlerine dayandır.\n"
     "Makale bölümleri soruyu yanıtlamaya yetmiyorsa bunu belirt. İlgisiz bilgileri ekleme.\n"
-    "Makaledeki bilgi ile ek teknik açıklamayı ayrı tut; makalede olmayan bir "
-    "görüşü makaleye veya yazara atfetme.\n"
+    "Makale dışından bilgi ekleme veya dış kaynaklarla doğrulama yaptığını söyleme.\n"
     + ARTICLE_PROMPT_DATA_POLICY +
     "Bu akışta web erişimin yoktur; web araması yapma.\n"
     "Cevabı kullanıcının dilinde ({language}) ver."
@@ -163,33 +164,6 @@ class QaDeps:
         return self.route.selected_mode if self.route is not None else AgentMode.FAST
 
 
-def _verify_snapshot_binding(context: ExecutionContext) -> None:
-    """Snapshot hash bağlantısını yeniden hesaplayarak doğrular (A0 §7.2).
-
-    ``entrypoints.verify_snapshot_binding`` ile aynı sözleşmedir; giriş
-    noktasıyla döngüsel import yaratmamak için burada uygulanır.
-
-    Raises:
-        PortError: ``stale_snapshot`` — hash alanı veya bağlam referansı uyuşmuyor.
-    """
-    snapshot = context.article_snapshot
-    if snapshot is None:
-        return
-    actual = compute_content_hash(snapshot.content)
-    if snapshot.content_hash != actual:
-        raise PortError(
-            AgentErrorCode.STALE_SNAPSHOT,
-            "makale snapshot'ı bozuk: content_hash alanı içeriğin SHA-256 özetiyle uyuşmuyor",
-            port="qa.validate",
-        )
-    if context.article_content_hash != actual:
-        raise PortError(
-            AgentErrorCode.STALE_SNAPSHOT,
-            "bayat bağlam: ExecutionContext.article_content_hash sunulan snapshot ile uyuşmuyor",
-            port="qa.validate",
-        )
-
-
 def build_retrieval_entry_query(context: ExecutionContext, *, max_history_tokens: int = 6) -> str:
     """Akışın ilk arama sorgusu: soru + takip ise geçmiş bağlam terimleri."""
     return build_retrieval_query(
@@ -203,11 +177,7 @@ def make_validate(deps: QaDeps) -> Callable[[QaState], Any]:
     async def validate(state: QaState) -> dict:
         assert_active(deps.tasks.cancel, deps.deadline)
         context = state["context"]
-        _verify_snapshot_binding(context)
-
-        snapshot = context.article_snapshot
-        if snapshot is None:
-            snapshot = await _fetch_snapshot(context, deps)
+        snapshot = await resolve_article_snapshot(context, deps.content)
 
         selected_text_ok: bool | None = None
         if context.selected_text is not None:
@@ -231,32 +201,37 @@ def make_validate(deps: QaDeps) -> Callable[[QaState], Any]:
     return validate
 
 
-async def _fetch_snapshot(context: ExecutionContext, deps: QaDeps):
-    """Yalnız referans taşıyan bağlamın (K7) içeriğini depodan getirir.
-
-    Raises:
-        PortError: ``validation_error`` — makale bağlamı yok; ``config_error``
-            — referans var ama depo sağlanmamış; ``not_found`` — makaleye
-            erişilemiyor; ``stale_snapshot`` — getirilen içerik referansla uyuşmuyor.
-    """
+async def resolve_article_snapshot(
+    context: ExecutionContext, content: ContentRepository | None,
+) -> ArticleSnapshot:
+    """Resolve the article and validate its identity, revision and content bytes."""
     if context.article_id is None:
         raise PortError(
             AgentErrorCode.VALIDATION_ERROR,
             "makale soru-cevap akışı makale bağlamı ister: article_id veya article_snapshot gerekli",
             port="qa.validate",
         )
-    if deps.content is None:
+    snapshot = context.article_snapshot
+    if snapshot is None:
+        if content is None:
+            raise PortError(
+                AgentErrorCode.CONFIG_ERROR,
+                "makale referansı içerik gömülü değil (K7) ve ContentRepository sağlanmadı; "
+                "içeriğe erişilemiyor",
+                port="qa.validate",
+            )
+        snapshot = await content.get_article(context.article_id)
+    if snapshot.article_id != context.article_id:
         raise PortError(
-            AgentErrorCode.CONFIG_ERROR,
-            "makale referansı içerik gömülü değil (K7) ve ContentRepository sağlanmadı; "
-            "içeriğe erişilemiyor",
-            port="qa.validate",
+            AgentErrorCode.STALE_SNAPSHOT, "makale kimliği bağlam referansıyla uyuşmuyor", port="qa.validate",
         )
-    snapshot = await deps.content.get_article(context.article_id)
-    if context.article_content_hash is not None and snapshot.content_hash != context.article_content_hash:
+    actual_hash = compute_content_hash(snapshot.content)
+    if actual_hash != snapshot.content_hash or (
+        context.article_content_hash is not None and actual_hash != context.article_content_hash
+    ):
         raise PortError(
             AgentErrorCode.STALE_SNAPSHOT,
-            "erişilen makale içeriği bağlam referansındaki content_hash ile uyuşmuyor",
+            "makale içeriği bağlam referansındaki content_hash ile uyuşmuyor",
             port="qa.validate",
         )
     if context.article_revision is not None and snapshot.article_revision != context.article_revision:
@@ -391,6 +366,7 @@ def build_bounded_article_prompt(
     selected_text_ok: bool,
     headings: list[str] | None = None,
     priority_indexes: set[int] | None = None,
+    article_title: str | None = None,
 ) -> tuple[str, list[IndexedChunk]]:
     """Keep evidence whole and use the same ordered records for generation and verification."""
     payload = build_article_prompt_data(context, records, selected_text_ok=selected_text_ok)
@@ -400,6 +376,8 @@ def build_bounded_article_prompt(
     payload["context"] = []
     if headings is not None:
         payload["headings"] = headings
+    if article_title is not None:
+        payload["article_title"] = article_title
     remaining = min(_ARTICLE_EVIDENCE_BYTES, MAX_ARTICLE_PROMPT_CHARS - len(_prompt_json(payload).encode("utf-8")))
     rank = sorted(range(len(records)), key=lambda index: records[index].chunk_index not in (priority_indexes or ()))
     selected_indexes = []

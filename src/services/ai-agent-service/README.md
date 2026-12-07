@@ -176,14 +176,11 @@ See `docs/entry-points.md`, `docs/port-contracts.md`,
 
 ## Capabilities and recovery boundaries
 
-| Intent | Production source | Availability |
-| --- | --- | --- |
-| Article QA / analysis | Backend-authorized published article snapshot and PostgreSQL retrieval | Requires matching article revision/hash and configured real providers |
-| Who am I / profile | Pinned canonical profile snapshot and provenance | Requires the approved mounted source; no web tools are supplied |
-| Research | Article evidence plus explicitly configured restricted web tools | External search is unavailable without its provider; budgets/deadline still apply |
-| Collaboration | Durable checkpoint plus backend-validated approval/action result | `needs_input` persists across worker restart; the agent cannot validate its own action |
-| Project guidance | No structured project repository is wired by default | Returns honest partial/unavailable guidance; no invented project records |
-| Content suggestion | No article catalogue is wired by default | Returns a partial availability response; article QA retrieval is a separate capability |
+The production worker accepts requests for a pinned published article. It checks
+the question against the article before choosing Fast or Analysis. An unrelated
+question receives a scope notice. Related questions use PostgreSQL retrieval and
+answer verification against the same article revision. The public worker has no
+web tools and rejects saved plans that would leave the article scope.
 
 After migration `0009`, production checkpoint payloads and their job fence checks
 commit in the same PostgreSQL transaction, including lease/deadline/cancellation

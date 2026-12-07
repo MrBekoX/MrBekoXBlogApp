@@ -35,7 +35,6 @@ from agent_core.adapters import (  # noqa: E402
 from agent_core.content.postgres import PostgresContentIndex, PostgresEmbeddingCache  # noqa: E402
 from agent_core.errors import AgentErrorCode, PortError  # noqa: E402
 from agent_core.models import BudgetProfile  # noqa: E402
-from agent_core.budget.policy import BudgetPolicy  # noqa: E402
 from agent_core.budget.postgres import PostgresBudgetStore  # noqa: E402
 from agent_core.budget.content_embedding import (  # noqa: E402
     ContentEmbeddingLimits, PostgresContentEmbeddingBudget, content_embedding_scope,
@@ -48,7 +47,6 @@ from agent_core.profile import (  # noqa: E402
     ProfileRetriever,
 )
 from agent_core.qa.retrieval import SnapshotRetriever  # noqa: E402
-from agent_core.web.config import research_tools_from_env  # noqa: E402
 
 from .messaging.connection import connect_broker  # noqa: E402
 from .messaging.content import ContentConsumerService, ContentIndexProjector, ContentSyncState, build_content_consumer  # noqa: E402
@@ -69,7 +67,7 @@ from .messaging.topology import (  # noqa: E402
     control_queue_for,
     execute_queue_for,
 )
-from .messaging.worker import ExecutionDependencies, ExecutionWorker, WorkerSettings  # noqa: E402
+from .messaging.worker import ExecutionDependencies, ExecutionWorker, WorkerSettings, article_run_budget_policy  # noqa: E402
 from .messaging.fenced_checkpoint import FencedCheckpointStore  # noqa: E402
 from .healthcheck import heartbeat_path  # noqa: E402
 
@@ -269,7 +267,6 @@ async def _compose_components(
         canonical_url_template=canonical_url_template,
         embedding_budget_factory=content_budget,
     ))
-    research_tools = research_tools_from_env(env)
     # Both profile execution paths share this already validated local source.
     deps = ExecutionDependencies(
         model=resolved_model,
@@ -282,21 +279,18 @@ async def _compose_components(
         checkpoint_factory=lambda inner, run_id, fence: FencedCheckpointStore(
             inner, pool, run_id, fence, schema=db_settings.schema,
         ),
-        web_tools=research_tools,
+        article_only=True,
         budget_factory=lambda context, fence: PostgresBudgetStore(
-            pool, BudgetPolicy.from_budget_profile(context.budget_profile,
-                # Internal article retrieval remains bounded and available when
-                # external tools are disabled: QA(3) + one analysis upgrade(9).
-                max_tool_attempts=max(context.budget_profile.max_tool_calls, 12)),
+            pool, article_run_budget_policy(context.budget_profile),
             context.run_id, fence, schema=db_settings.schema),
     )
 
     worker_settings = WorkerSettings(
         # These limits are selected by the server, never by a client's profile
-        # label. No configured search provider means no external search budget.
+        # label. The public agent uses only the article index.
         budget_profile=BudgetProfile(name="standard", max_model_calls=16, max_total_tokens=32000,
             max_tool_calls=env_int("AGENT_MAX_TOOL_CALLS", 24, env),
-            max_web_search_calls=env_int("AGENT_MAX_WEB_SEARCH_CALLS", 8, env) if research_tools is not None else 0,
+            max_web_search_calls=0,
             max_duration_seconds=600.0),
         worker_id=env.get("AGENT_WORKER_ID", "agent-py-worker"),
         queue_classes=tuple(

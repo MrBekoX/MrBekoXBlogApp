@@ -81,8 +81,7 @@ _ANALYSIS_SYSTEM_TEMPLATE = (
     "örneklerle ve kod parçalarıyla destekle.\n"
     "Cevabını yalnızca context alanındaki makale bölümlerine dayandır.\n"
     "Makale bölümleri bir başlığı karşılamıyorsa bunu açıkça belirt. Bilgi uydurma.\n"
-    "Makaledeki bilgi ile ek teknik açıklamayı ayrı tut; makalede olmayan bir "
-    "görüşü makaleye veya yazara atfetme.\n"
+    "Makalenin desteklemediği teknik açıklama, öneri veya kod örneği ekleme.\n"
     + ARTICLE_PROMPT_DATA_POLICY +
     "Bu akışta web erişimin yoktur; web araması yapma.\n"
     "Cevabı kullanıcının dilinde ({language}) ver."

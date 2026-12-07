@@ -80,9 +80,9 @@ if (name === 'owner_change') {
     channel.postMessage({ type: 'logout', _tabId: 'browser-fixture-other-tab' });
     channel.close();
   });
-  root.render(<AuthSyncProvider><AgentChatPanel lang="en" topic="auto"
-    storageKey="acceptance-owner_change" restoreScope={{ topic: 'auto' }} /></AuthSyncProvider>);
-} else if (name === 'scope_switch') {
+  root.render(<AuthSyncProvider><AgentChatPanel lang="en" storageKey="acceptance-owner_change"
+    article={{ articleId: 'fixture-article', articleSlug: 'fixture-article' }} /></AuthSyncProvider>);
+} else if (name === 'article_scope') {
   root.render(<ArticleAgentPanel articleId="fixture-article" articleSlug="fixture-article" />);
 } else {
   root.render(<AcceptancePanel />);

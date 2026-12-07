@@ -268,10 +268,10 @@ try {
   assert.equal(/"@type"\s*:\s*"Person"/.test(aboutSource), false, 'Person JSON-LD is absent from the raw response');
   assert.equal(aboutSource.includes('Bilgisayar mühendisliği mezunu. Web ve mobil uygulamalar geliştiriyor.'), false,
     'The previous default intro is absent from the raw response');
+  assert.equal(aboutSource.includes('Profil asistanı'), false, 'About does not advertise a profile assistant');
 
   const aboutArticle = query('main article');
   const profileAgent = query('main article [data-testid="profile-agent-panel"]');
-  const advisorSummary = `${profileAgent}?.closest('details')?.querySelector('summary')`;
   const profileProject = query('main article #fixture-status-dashboard');
   const projectNotes = `${profileProject}?.closest('details')`;
   const projectNotesSummary = `${projectNotes}?.querySelector('summary')`;
@@ -318,8 +318,7 @@ try {
       .some(script => JSON.parse(script.textContent)['@type'] === 'Person')`), false, 'Person JSON-LD is omitted');
     assert.equal(await cdp.evaluate(`new URL(${query('link[rel="canonical"]')}.href).pathname`), '/about');
     assert.equal(await cdp.evaluate(visible(agentTab)), false, 'Article Agent tab is article-only');
-    assert.equal(await cdp.evaluate(`${advisorSummary}.textContent.trim()`), 'Profil asistanı');
-    assert.equal(await cdp.evaluate(`${profileAgent}.closest('details').open`), false, 'The profile agent starts collapsed');
+    assert.equal(await cdp.evaluate(`${profileAgent} === null`), true, 'About does not render a profile agent');
   };
 
   await dimensions(1366, 900, false);
@@ -334,8 +333,6 @@ try {
   await waitFor(`!${projectNotes}.open`, 'The project notes close when toggled');
   await click(projectNotesSummary, 'Expand the canonical project notes');
   await waitFor(visible(profileProject), 'The canonical project remains visible when notes are expanded');
-  await click(advisorSummary, 'Expand the optional profile agent');
-  await waitFor(visible(profileAgent), 'The optional profile agent is available when expanded');
   console.log('About portfolio, social links, profile disclosures, metadata and raw response verified.');
 } finally {
   cdp?.close();

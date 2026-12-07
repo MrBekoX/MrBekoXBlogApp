@@ -51,8 +51,8 @@ let cdp;
 const results = [];
 const cases = ['normal', 'lost_terminal_get', 'reconnect', 'restore_research', 'provisional_recovery',
   'provisional_clock_skew', 'provisional_expiry', 'provisional_final_offline', 'lost_waiting_input_notice',
-  'scope_switch', 'owner_change'];
-const storedTerminalCases = ['scope_switch', 'owner_change'];
+  'article_scope', 'owner_change'];
+const storedTerminalCases = ['article_scope', 'owner_change'];
 const articleStorageKeys = ['agent-run:fixture-article', 'agent-run:v2:article:fixture-article:auto',
   'agent-run:v2:article:fixture-article:who_am_i'];
 const unrelatedProfileKey = 'agent-run:v2:profile:fixture-profile:who_am_i';
@@ -68,6 +68,7 @@ function accepted(ctx) { return { runId: ctx.runId, conversationId: 'browser-con
 function status(ctx) { return { ...accepted(ctx), status: ctx.phase, lastEventSequence: ctx.seq,
   modePreference: ctx.name === 'restore_research' ? 'deep_research' : 'auto', selectedMode: 'fast',
   question: 'Please explain this article.', language: 'en', conversationTopic: 'auto',
+  articleId: storedTerminalCases.includes(ctx.name) ? 'fixture-article' : null,
   isProvisionalTerminal: ctx.until !== null && Date.now() < ctx.until,
   reconciliationUntil: ctx.until === null ? null : new Date(ctx.until).toISOString(),
   reconciliationRemainingSeconds: ctx.until === null ? 0 : Math.max(Math.ceil((ctx.until - Date.now()) / 1000), 0),
@@ -85,7 +86,7 @@ const server = http.createServer(async (req, res) => {
   const ctx = current;
   if (url.pathname === '/harness.js') { res.writeHead(200, { 'Content-Type': 'text/javascript' }); res.end(await readFile(path.join(out, 'harness.js'))); return; }
   if (url.pathname === '/') {
-    const storageKeys = ctx.name === 'scope_switch' ? [...articleStorageKeys, unrelatedProfileKey]
+    const storageKeys = ctx.name === 'article_scope' ? [...articleStorageKeys, unrelatedProfileKey]
       : ['restore_research', 'owner_change'].includes(ctx.name) ? [`acceptance-${ctx.name}`] : [];
     const seed = storageKeys.map(key => `localStorage.setItem('${key}','${RUN}');`).join('');
     res.writeHead(200, { 'Content-Type': 'text/html', 'Content-Security-Policy':
@@ -203,25 +204,29 @@ try {
     };
     if (storedTerminalCases.includes(name)) {
       const answerVisible = 'Boolean(document.body?.textContent?.includes("Verified queue guidance."))';
-      if (name === 'scope_switch') {
+      if (name === 'article_scope') {
         const panel = 'document.querySelector(\'[data-testid="agent-panel"]\')';
         await until(() => cdp.evaluate(`Boolean((${panel})?.querySelector('textarea'))
           && ${JSON.stringify(articleStorageKeys)}.every(key => localStorage.getItem(key) === null)`),
         'Article chat starts empty and clears all obsolete article storage keys');
-        const switchTopic = (topic) => cdp.evaluate(`(() => {
-          const select = document.querySelector('[data-testid="agent-panel"] select');
-          select.value = '${topic}';
-          select.dispatchEvent(new Event('change', { bubbles: true }));
-        })()`);
-        for (const topic of ['who_am_i', 'auto']) {
-          await switchTopic(topic);
-          await until(() => cdp.evaluate(`(${panel})?.dataset.topic === '${topic}' && !(${answerVisible})`),
-            `Article topic ${topic} ignores legacy runs`);
-        }
+        assert.equal(await cdp.evaluate(answerVisible), false, 'Article chat ignores legacy runs');
+        assert.deepEqual(await cdp.evaluate(`Array.from((${panel}).querySelectorAll('select option'), option => option.value)`),
+          ['auto', 'fast', 'analysis'], 'Article chat only exposes article answer modes');
+        assert.equal(await cdp.evaluate(`Boolean((${panel}).querySelector('input[type="checkbox"]'))`), false);
         assert.equal(ctx.gets, 0, 'Article chat must not fetch previously stored runs');
         assert.equal(ctx.eventReads, 0, 'Article chat must not replay previously stored runs');
         assert.equal(await cdp.evaluate(`localStorage.getItem('${unrelatedProfileKey}')`), RUN,
           'Article cleanup leaves the profile storage key intact');
+        await cdp.evaluate(`(${panel}).querySelector('textarea').focus()`);
+        await cdp.send('Input.insertText', { text: 'Please explain this article.' });
+        const submit = `(${panel}).querySelector('button[type="submit"]')`;
+        await until(() => cdp.evaluate(`!${submit}.disabled`), 'Article question can be submitted');
+        await cdp.evaluate(`${submit}.click()`);
+        await until(() => cdp.evaluate(answerVisible), 'Article question completes');
+        assert.equal(ctx.posts.length, 1);
+        assert.equal(ctx.posts[0].path, '/api/v1/agent/messages');
+        assert.equal(ctx.posts[0].body.articleId, 'fixture-article');
+        assert.equal(ctx.posts[0].body.conversationTopic, 'auto');
       } else {
         await until(() => cdp.evaluate(answerVisible), `${name}: authorized terminal restoration`);
         ctx.ownerDenied = true;
@@ -229,8 +234,8 @@ try {
         await until(() => cdp.evaluate(`!(${answerVisible}) && !localStorage.getItem('acceptance-owner_change')`),
           'logout in another tab clears the now-forbidden terminal answer', 4000);
         assert(ctx.gets >= 2, 'the new session must verify ownership server-side');
+        assert.equal(ctx.posts.length, 0);
       }
-      assert.equal(ctx.posts.length, 0);
       assert.equal(ctx.collected, 0);
       results.push({ case: name, passed: true, requests: ctx.gets, automaticImages: ctx.collected });
       await closeCase();

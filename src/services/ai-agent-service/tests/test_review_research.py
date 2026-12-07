@@ -93,7 +93,7 @@ def test_research_tools_use_separate_run_budgets(monkeypatch):
 
 
 @pytest.mark.parametrize("search_enabled", [False, True])
-def test_production_composition_actually_binds_research_tools(monkeypatch, tmp_path, search_enabled):
+def test_production_composition_keeps_the_agent_article_only_even_with_search_configuration(monkeypatch, tmp_path, search_enabled):
     from app.service_main import _compose_components
     from agent_core.adapters import EmbeddingProviderSettings, LlmProviderSettings, OpenAiEmbeddingProvider, OpenAiModelProvider
     from agent_core.adapters.http_content_repository import ContentRepositorySettings, HttpContentRepository
@@ -114,8 +114,10 @@ def test_production_composition_actually_binds_research_tools(monkeypatch, tmp_p
         settings=settings, raw_embedding=OpenAiEmbeddingProvider(settings),
         resolved_content=HttpContentRepository(ContentRepositorySettings("http://backend/api/v1", "test-only")),
         resolved_profile=profile))
-    assert callable(components.worker._deps.web_tools) is search_enabled
-    assert components.worker._settings.budget_profile.max_web_search_calls == (8 if search_enabled else 0)
+    assert components.worker._deps.article_only
+    assert components.worker._deps.retriever is not None
+    assert components.worker._deps.web_tools is None
+    assert components.worker._settings.budget_profile.max_web_search_calls == 0
     assert components.worker._settings.budget_profile.max_tool_calls == 24
 
 

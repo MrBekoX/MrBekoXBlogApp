@@ -1,23 +1,5 @@
 'use client';
 
-/**
- * Ortak agent sohbet paneli (makale paneli ve /about Who am I paneli).
- *
- * Davranış useAgentSession'dadır (SignalR + replay + yoklama, iptal, resume,
- * geri yükleme); bu bileşen görünüm + besteci durumunu taşır:
- * - Sohbet: kullanıcı + agent balonları; agent yanıtı react-markdown zinciri.
- * - Canlı işlem adımları yalnız GERÇEK olaylardan; canlı yanıt yalnız konu
- *   akışa açıksa (who_am_i'de cevap denetimli terminal sonuçtan gelir).
- * - Kontroller: Enter gönder / Shift+Enter satır (IME kompozisyonu korunur);
- *   çalışırken İPTAL; başarısız terminalde TEKRAR DENE; boş sohbet önerileri.
- * - Kaydırma: kullanıcı en alttayken otomatik takip; yukarıdaysa "Yeni içerik".
- * - Erişilebilirlik: aria-live durum bildirimi, useId tabanlı benzersiz DOM
- *   kimlikleri (iki panel aynı sayfada çakışmaz), prefers-reduced-motion, mobil
- *   tek kolon.
- * - Konu kuralları: makale bağlamı kutusu ve "Derin araştırma" yalnız auto'da;
- *   who_am_i isteği articleId/selectedText taşımaz (lib/agent/topic).
- */
-
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import Link from 'next/link';
 import {
@@ -27,7 +9,6 @@ import {
   ExternalLink,
   Globe,
   Loader2,
-  Play,
   RotateCcw,
   Send,
   Square,
@@ -41,24 +22,17 @@ import { Badge } from '@/components/ui/badge';
 import { cn } from '@/lib/utils';
 import { agentApi } from '@/lib/agent-api';
 import { agentTexts, agentTopicTexts, type AgentLang } from '@/lib/agent-i18n';
-import {
-  buildAgentRequest,
-  topicAllowsArticleContext,
-  topicAllowsResearch,
-  topicStreamsLiveAnswer,
-} from '@/lib/agent/topic';
+import { buildAgentRequest } from '@/lib/agent/topic';
 import { resolveCitationLink } from '@/lib/agent/citations';
 import {
   isActivePhase,
   isTerminalPhase,
   unavailableMessage,
   validateRestoredRun,
-  type RestoreScope,
 } from '@/lib/agent/session-model';
 import { useAgentSession, type AgentSubmitRequest, type AgentTurn } from '@/hooks/use-agent-session';
 import { useAuthStore } from '@/stores/auth-store';
 import type {
-  AgentConversationTopic,
   AgentModePreference,
   AgentRunCitation,
   AgentRunStatus,
@@ -68,17 +42,13 @@ import { AgentStepsPanel } from './agent-steps';
 
 export interface AgentChatPanelProps {
   lang: AgentLang;
-  topic: AgentConversationTopic;
   /** Son run kimliğini sayfa yenilemeleri arasında saklamak için kullanılan anahtar. */
   storageKey?: string;
-  /** Backend run'ının eşleşmesi gereken konu/kapsam. */
-  restoreScope: RestoreScope;
-  /** Makale bağlamı (yalnız auto konusunda kullanılır; kaynak kartı slug'ı). */
-  article?: { articleId: string; articleSlug: string };
-  /** Çalışma etkinliği değişince üst bileşene bildirilir (konu kilidi). */
-  onRunActiveChange?: (active: boolean) => void;
+  article: { articleId: string; articleSlug: string };
   layout?: 'sidebar';
 }
+
+type ArticleModePreference = Exclude<AgentModePreference, 'deep_research'>;
 
 export function AgentChatPanel(props: AgentChatPanelProps) {
   const userId = useAuthStore((state) => state.user?.id);
@@ -89,18 +59,12 @@ export function AgentChatPanel(props: AgentChatPanelProps) {
 
 function AgentChatSession({
   lang,
-  topic,
   storageKey,
-  restoreScope,
   article,
-  onRunActiveChange,
   layout,
 }: AgentChatPanelProps) {
   const t = agentTexts[lang];
-  const topicTexts = agentTopicTexts(lang, topic);
-  const streamLiveAnswer = topicStreamsLiveAnswer(topic);
-  const showArticleContext = Boolean(article) && topicAllowsArticleContext(topic);
-  const showResearch = topicAllowsResearch(topic);
+  const topicTexts = agentTopicTexts(lang, 'auto');
   const inSidebar = layout === 'sidebar';
 
   const questionId = useId();
@@ -108,46 +72,45 @@ function AgentChatSession({
   const modeId = useId();
 
   const [question, setQuestion] = useState('');
-  const [modePreference, setModePreference] = useState<AgentModePreference>('auto');
-  const [includeArticleContext, setIncludeArticleContext] = useState(true);
+  const [modePreference, setModePreference] = useState<ArticleModePreference>('auto');
   const [showNewContent, setShowNewContent] = useState(false);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const atBottomRef = useRef(true);
 
-  const articleId = article?.articleId;
+  const { articleId } = article;
   const buildRequest = useCallback(
     (request: AgentSubmitRequest) =>
       buildAgentRequest({
-        topic,
+        topic: 'auto',
         question: request.question,
         language: lang,
-        modePreference: request.modePreference ?? modePreference,
-        deepResearch: request.deepResearch,
+        modePreference: request.modePreference === 'deep_research' ? modePreference : request.modePreference ?? modePreference,
+        deepResearch: false,
         idempotencyKey: request.idempotencyKey,
         conversationId: request.conversationId,
-        articleId: includeArticleContext ? articleId : undefined,
+        articleId,
       }),
-    [articleId, includeArticleContext, lang, modePreference, topic],
+    [articleId, lang, modePreference],
   );
 
   const validateRestore = useCallback(
-    (status: AgentRunStatus, storedRunId: string) => validateRestoredRun(status, storedRunId, restoreScope).ok,
-    [restoreScope],
+    (status: AgentRunStatus, storedRunId: string) => validateRestoredRun(status, storedRunId, { topic: 'auto', articleId }).ok,
+    [articleId],
   );
 
   const session = useAgentSession({
     storageKey,
-    topic,
+    topic: 'auto',
     lang,
     buildRequest,
     validateRestoredRun: validateRestore,
-    streamLiveAnswer,
+    streamLiveAnswer: true,
   });
   const {
     turns,
-    steps,
+    steps: replaySteps,
     stepsOpen,
     toggleSteps,
     announcement,
@@ -155,17 +118,14 @@ function AgentChatSession({
     channel,
     nowTick,
     submitting,
-    resuming,
     activeTurn,
     isRunActive,
     activeWaitingInput,
     activeIsProvisional,
     finalVerificationUnavailable,
   } = session;
-
-  useEffect(() => {
-    onRunActiveChange?.(isRunActive);
-  }, [isRunActive, onRunActiveChange]);
+  const steps = replaySteps.filter((step) => step.kind !== 'action_proposed');
+  const isCancelling = activeTurn?.phase === 'cancelling';
 
   // Takip: kullanıcı en alttaysa yeni içeriğe otomatik kaydır; değilse pill göster.
   const lastResult = activeTurn?.status?.result ?? null;
@@ -216,9 +176,9 @@ function AgentChatSession({
     if (accepted) setQuestion('');
   };
 
-  const handleSubmitQuestion = (text: string, deepResearch: boolean) => {
+  const handleSubmitQuestion = (text: string) => {
     if (text.trim().length === 0) return;
-    void session.submit(text, deepResearch).then(clearOnAccept);
+    void session.submit(text, false).then(clearOnAccept);
   };
 
   const askAgain = (turn: AgentTurn) => {
@@ -233,7 +193,6 @@ function AgentChatSession({
         ? 'ide-scrollbar flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto'
         : 'space-y-4'}
       data-testid="agent-chat"
-      data-topic={topic}
     >
       {/* Erişilebilir durum bildirimi (aria-live) */}
       <div aria-live="polite" role="status" className="sr-only">
@@ -296,11 +255,8 @@ function AgentChatSession({
                     />
                   ) : null}
 
-                  {/* Canlı yanıt: generation_delta parçalarının birleşimi. Yalnız
-                      çalışma aktifken ve konu akışa açıkken; terminalde TurnResult
-                      devralır (metin iki kez basılmaz). Duyuru yalnız İLK delta'da
-                      tek kez yapılır, bu yüzden akış kapsayıcısı aria-live TAŞIMAZ. */}
-                  {streamLiveAnswer && runActive && turn.liveAnswer ? (
+                  {/* Canlı yanıtın yerini terminalde TurnResult alır. */}
+                  {runActive && turn.liveAnswer ? (
                     <div data-testid="agent-live-answer" className="space-y-1 border-t border-ide-border pt-2">
                       <p className="flex items-center gap-1.5 text-xs uppercase text-gray-500">
                         {t.answerHeading}
@@ -325,39 +281,9 @@ function AgentChatSession({
                     </p>
                   )}
 
-                  {/* Who am I: cevap yalnız kaynak/politika denetimli terminal sonuçtan gelir. */}
-                  {!streamLiveAnswer && runActive && turn.phase !== 'cancelling' && (
-                    <p className="text-[11px] text-gray-500">{t.whoAmIVerifiedAnswerNote}</p>
-                  )}
-
                   {turn.phase === 'cancelling' && (
                     <p className="flex items-center gap-2 text-xs text-amber-400">
                       <Loader2 className="h-3 w-3 animate-spin" /> {t.statusCancelling}
-                    </p>
-                  )}
-
-                  {/* B9: agent ek girdi bekliyor — çalışma terminal değil, devam ettirilebilir */}
-                  {isLatest && activeWaitingInput && (
-                    <div className="flex flex-wrap items-center gap-2">
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="sm"
-                        onClick={() => void session.resumeRun(turn.runId, steps[steps.length - 1].sequence)}
-                        disabled={resuming}
-                        className="gap-2"
-                      >
-                        {resuming ? <Loader2 className="h-3 w-3 animate-spin" /> : <Play className="h-3 w-3" />}
-                        {t.resumeAction}
-                      </Button>
-                      <p className="text-xs text-amber-400">{t.statusNeedsInput}</p>
-                    </div>
-                  )}
-
-                  {/* Resume reddi (ör. eski sürüm) çalışırken form gizli olduğundan burada gösterilir */}
-                  {isLatest && activeWaitingInput && error && (
-                    <p role="alert" className="text-xs text-red-400">
-                      {error}
                     </p>
                   )}
 
@@ -456,21 +382,24 @@ function AgentChatSession({
             variant="outline"
             size="sm"
             onClick={() => void session.cancel()}
-            disabled={activeTurn?.phase === 'cancelling' || submitting}
+            disabled={isCancelling || submitting}
             className="gap-2"
           >
             <Square className="h-3 w-3" /> {t.cancel}
           </Button>
-          <p className="text-xs text-gray-500">
-            {activeTurn?.phase === 'cancelling' ? t.cancelRequestedNote : t.sendHint}
-          </p>
+          {isCancelling ? (
+            <p className="text-xs text-gray-500">{t.cancelRequestedNote}</p>
+          ) : activeWaitingInput ? (
+            <p className="text-xs text-amber-400">{t.cancelWaitingArticleRun}</p>
+          ) : null}
+          {!isCancelling && error && <p role="alert" className="text-xs text-red-400">{error}</p>}
         </div>
       ) : (
         <form
           className="shrink-0 space-y-2"
           onSubmit={(event) => {
             event.preventDefault();
-            handleSubmitQuestion(question, false);
+            handleSubmitQuestion(question);
           }}
         >
           <div className="space-y-1">
@@ -486,7 +415,7 @@ function AgentChatSession({
                 // Enter gönderir, Shift+Enter satır atlar (IME kompozisyonu korunur).
                 if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
                   event.preventDefault();
-                  if (canSubmit) handleSubmitQuestion(question, false);
+                  if (canSubmit) handleSubmitQuestion(question);
                 }
               }}
               placeholder={topicTexts.placeholder}
@@ -509,30 +438,18 @@ function AgentChatSession({
               <select
                 id={modeId}
                 value={modePreference}
-                onChange={(event) => setModePreference(event.target.value as AgentModePreference)}
+                onChange={(event) => {
+                  const value = event.target.value;
+                  setModePreference(value === 'fast' || value === 'analysis' ? value : 'auto');
+                }}
                 className="w-full rounded border border-ide-border bg-black/30 px-2 py-2 text-sm text-gray-200"
               >
                 <option value="auto">{t.modeAuto}</option>
                 <option value="fast">{t.modeFast}</option>
                 <option value="analysis">{t.modeAnalysis}</option>
-                <option value="deep_research">{t.modeDeepResearch}</option>
               </select>
             </div>
           </div>
-
-          {showArticleContext && (
-            <label className="flex items-center gap-2 text-xs text-gray-400">
-              <input
-                type="checkbox"
-                checked={includeArticleContext}
-                onChange={(event) => setIncludeArticleContext(event.target.checked)}
-                className="accent-ide-primary"
-              />
-              {t.includeArticleContext}
-            </label>
-          )}
-
-          {topic === 'who_am_i' && <p className="text-[11px] text-gray-500">{t.whoAmIScopeNote}</p>}
 
           {error && (
             <p role="alert" className="text-xs text-red-400">
@@ -545,18 +462,6 @@ function AgentChatSession({
               {submitting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
               {submitting ? t.sending : t.send}
             </Button>
-            {showResearch && (
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                disabled={!canSubmit}
-                onClick={() => handleSubmitQuestion(question, true)}
-                className="gap-2"
-              >
-                {t.modeDeepResearch}
-              </Button>
-            )}
           </div>
         </form>
       )}

@@ -67,13 +67,13 @@ describe('validateRestoredRun (konu/run/sahip sızıntısı yok)', () => {
     ).toBe(true);
   });
 
-  it('makale bağlamı kapalı auto run (articleId yok) aynı panelde geçer', () => {
+  it.each([null, undefined])('makaleye bağlı olmayan auto run (%j) makale panelinde reddedilir', (articleId) => {
     expect(
-      validateRestoredRun({ runId: RUN, conversationTopic: 'auto', articleId: null }, RUN, {
+      validateRestoredRun({ runId: RUN, conversationTopic: 'auto', articleId }, RUN, {
         topic: 'auto',
         articleId: ARTICLE,
-      }).ok,
-    ).toBe(true);
+      }),
+    ).toEqual({ ok: false, reason: 'article_mismatch' });
   });
 
   it('eski backend konu alanı göndermezse auto sayılır', () => {

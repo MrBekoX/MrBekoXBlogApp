@@ -225,11 +225,11 @@ public sealed class AcceptAgentRunCommandHandler(
                     .MaxAsync(r => (long?)r.TurnSequence, ct);
                 var turnSequence = (lastTurn ?? 0) + 1;
 
-                // v2: aynı sahip + konuşma + konu için sunum denetiminden geçen tamamlanmış turlar (K6).
+                // v2: sunum denetiminden geçen tamamlanmış turlar, seçilen makalenin kapsamıyla sınırlıdır.
                 IReadOnlyList<AgentConversationTurn> history = [];
                 if (wireVersion >= AgentMessageTypeRegistry.V2 && historyComposer is not null && lastTurn is not null)
                 {
-                    history = await historyComposer.ComposeAsync(ownerKey, conversationId, topic, ct);
+                    history = await historyComposer.ComposeAsync(ownerKey, conversationId, topic, article?.Id, ct);
                 }
 
                 var runId = Guid.NewGuid();

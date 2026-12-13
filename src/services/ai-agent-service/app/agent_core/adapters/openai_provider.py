@@ -24,6 +24,9 @@ import httpx
 from ..errors import AgentErrorCode, PortError
 from ..budget.guard import estimate_model_input_tokens
 from ..ports import CancellationToken, ModelRequest, ModelResponse, ModelUsage
+from ..readiness.observe import note_first_token
+from ..readiness.resilience import CircuitBreaker
+from ..readiness.security import assert_configured_egress
 from .config import DEFAULT_LLM_BASE_URL, LlmProviderSettings
 from ..telemetry import set_span_attributes, trace_operation
 
@@ -177,6 +180,7 @@ class OpenAiModelProvider:
         self._owns_client = client is None
         self._clock = clock or time.monotonic
         self._delta_flush_interval = delta_flush_interval
+        self._breaker = CircuitBreaker()
 
     async def aclose(self) -> None:
         """Kendi kurduğu istemciyi kapatır; enjekte edilen istemciye dokunmaz."""
@@ -206,7 +210,14 @@ class OpenAiModelProvider:
         with trace_operation("chat", kind="client", attributes={
             "gen_ai.provider.name": "openai_compatible", "gen_ai.request.model": self._settings.model,
         }) as span:
-            response = await self._stream_complete(request, cancel=cancel, on_delta=on_delta)
+            self._breaker.raise_if_open()
+            try:
+                response = await self._stream_complete(request, cancel=cancel, on_delta=on_delta)
+            except PortError as error:
+                if error.code in {AgentErrorCode.PROVIDER_ERROR, AgentErrorCode.TIMEOUT}:
+                    self._breaker.record_failure()
+                raise
+            self._breaker.record_success()
             set_span_attributes(span, {
                 "gen_ai.usage.input_tokens": response.usage.prompt_tokens,
                 "gen_ai.usage.output_tokens": response.usage.completion_tokens,
@@ -256,6 +267,9 @@ class OpenAiModelProvider:
         responses = self._settings.api_mode == "responses"
         endpoint = "responses" if responses else "chat/completions"
         base_url = self._settings.base_url.rstrip("/")
+        assert_configured_egress(base_url)
+        started = time.monotonic()
+        saw_token = False
         official_openai = base_url == DEFAULT_LLM_BASE_URL
         headers = {
             "Authorization": f"Bearer {self._settings.api_key}",
@@ -296,6 +310,9 @@ class OpenAiModelProvider:
                         completion = event
                         continue
                     if event:
+                        if not saw_token:
+                            note_first_token(max(0.0, time.monotonic() - started))
+                            saw_token = True
                         pieces.append(event)
                         buffer.append(event)
                         now = self._clock()

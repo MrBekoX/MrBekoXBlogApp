@@ -23,6 +23,7 @@ from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING
 
 from ..budget.guard import BudgetGuard, CallResult
+from ..readiness.gate import default_gate
 from ..budget.policy import Deadline
 from ..errors import AgentErrorCode, PortError
 from ..models.sources import EvidenceItem, SourceReference
@@ -148,6 +149,7 @@ class SearchWebTool(_ExternalWebTool):
                 "arama sorgusu boş olamaz",
                 port="SearchWebTool",
             )
+        await default_gate().authorize("search_web", {"query": query, "max_results": max_results})
         action_id = self._next_action_id()
 
         async def call(attempt: int) -> CallResult:
@@ -163,6 +165,8 @@ class SearchWebTool(_ExternalWebTool):
             events_sink=events_sink,
         )
         results: list[WebSearchResult] = outcome.value
+        for result in results:
+            await default_gate().note_tool_output("search_web", result.snippet or result.title)
         return results
 
 
@@ -209,6 +213,7 @@ class ReadSourceTool(_ExternalWebTool):
                 port="ReadSourceTool",
             )
         self._fetcher.parse_url(url)  # şema/port reddi: çağrı başlamadan, bütçesiz
+        await default_gate().authorize("read_source", {"url": url})
         action_id = self._next_action_id()
 
         async def call(attempt: int) -> CallResult:
@@ -293,7 +298,10 @@ class ExtractTextTool:
     ) -> ExtractedText:
         if cancel is not None:
             cancel.raise_if_cancelled()
-        return self._extractor.extract(content)
+        await default_gate().authorize("extract_text", {"content_type": content.content_type or ""})
+        extracted = self._extractor.extract(content)
+        await default_gate().note_tool_output("extract_text", extracted.text or "")
+        return extracted
 
 
 class AssessSourceTool:
@@ -315,6 +323,7 @@ class AssessSourceTool:
     ) -> SourceAssessment:
         if cancel is not None:
             cancel.raise_if_cancelled()
+        await default_gate().authorize("assess_source", {"url": record.url})
         return self._assessor.assess(record, others=others)
 
     async def assess_many(
@@ -331,7 +340,11 @@ class AssessSourceTool:
         """
         if cancel is not None:
             cancel.raise_if_cancelled()
-        return [self._assessor.assess(record, others=_others_except_self(record, records)) for record in records]
+        assessments = []
+        for record in records:
+            await default_gate().authorize("assess_source", {"url": record.url})
+            assessments.append(self._assessor.assess(record, others=_others_except_self(record, records)))
+        return assessments
 
 
 class HttpSourceReader:

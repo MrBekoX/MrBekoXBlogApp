@@ -22,9 +22,10 @@ from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapProp
 from .errors import AgentErrorCode, PortError
 
 
-_OPERATIONS = {"agent.execute", "chat", "embeddings", "retrieval", "tool"}
+_OPERATIONS = {"agent.execute", "invoke_agent", "chat", "embeddings", "retrieval", "tool", "execute_tool"}
 _TEXT_FIELDS = {"gen_ai.operation.name", "gen_ai.provider.name", "gen_ai.request.model", "blogapp.run.intent",
-                "blogapp.run.status", "messaging.system", "messaging.operation.name", "blogapp.usage.basis"}
+                "blogapp.run.status", "messaging.system", "messaging.operation.name", "blogapp.usage.basis",
+                "blogapp.prompt.version", "blogapp.tool.name"}
 _COUNT_FIELDS = {"gen_ai.usage.input_tokens", "gen_ai.usage.output_tokens", "blogapp.execution.attempt",
                  "blogapp.embedding.requests", "blogapp.embedding.reported_tokens", "blogapp.embedding.estimated_tokens",
                  "blogapp.embedding.uncertain_tokens"}
@@ -206,7 +207,7 @@ def trace_operation(operation, *, parent=None, attributes=None, kind="internal")
         yield None
         return
     safe = _safe_attributes(attributes)
-    if operation in {"chat", "embeddings"}:
+    if operation in {"chat", "embeddings", "invoke_agent", "execute_tool"}:
         safe["gen_ai.operation.name"] = operation
     try:
         parent_context = None

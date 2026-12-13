@@ -181,6 +181,13 @@ services:
       postgres:
         condition: service_healthy
     networks: [backend-net]
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     restart: "no"
 
   ai-agent:
@@ -215,6 +222,18 @@ services:
       AGENT_EMBEDDING_MODEL: text-embedding-3-small
       AGENT_EMBEDDING_DIMENSIONS: "1536"
       AGENT_WORKER_QUEUE_CLASSES: fast,research
+      AGENT_RATE_WINDOW_SECONDS: "60"
+      AGENT_RATE_USER_REQUESTS: "30"
+      AGENT_RATE_USER_TOKENS: "200000"
+      AGENT_RATE_GLOBAL_REQUESTS: "300"
+      AGENT_RATE_GLOBAL_TOKENS: "2000000"
+      AGENT_DAILY_TOKEN_LIMIT: "2000000"
+      AGENT_TOKEN_SPIKE: "80000"
+      AGENT_TOOL_SPIKE: "40"
+      AGENT_QUERY_CACHE: exact
+      AGENT_EGRESS_HOSTS: api.openai.com,backend
+      AGENT_READINESS_STORE: postgres
+      AGENT_KILL_SWITCH_PATH: /srv/ai-agent-service/.agent_checkpoints/kill-switch
     volumes:
       - agent_state:/srv/ai-agent-service/.agent_checkpoints
       - type: bind
@@ -229,6 +248,13 @@ services:
       agent-migrate:
         condition: service_completed_successfully
     networks: [backend-net]
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     restart: unless-stopped
     stop_grace_period: 45s
     healthcheck:

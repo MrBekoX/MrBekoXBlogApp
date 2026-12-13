@@ -82,6 +82,7 @@ from agent_core.budget.policy import BudgetPolicy
 from agent_core.budget.store import PolicyBudgetStore
 from agent_core.collab.models import CollabStage
 from agent_core.collab.runner import reconcile_resolved_collaboration
+from agent_core.readiness.gate import default_gate
 from agent_core.telemetry import set_span_attributes, trace_operation
 from agent_core.web.tools import WebTools
 from agent_core.entrypoints import (
@@ -266,6 +267,7 @@ class ExecutionDependencies:
     profile_retriever: Any | None = None
     budget_factory: Callable[[ExecutionContext, int], BudgetStore] | None = None
     article_only: bool = False
+    readiness: Any | None = None
 
 
 @dataclass(frozen=True)
@@ -843,6 +845,28 @@ class ExecutionWorker:
             # yürütme başlamaz (ne taze yol ne checkpoint resume).
             self._ensure_execution_allowed(payload_model)
             context = self._build_context(payload_model, claimed)
+            self._readiness_started = time.monotonic()
+            await self._readiness().admit_run(
+                user_ref=str(payload_model.user_ref),
+                conversation_id=claimed.conversation_id,
+                question=context.question,
+                article_hash=context.article_content_hash,
+            )
+            cached = self._readiness().cached_outcome(
+                user_ref=str(payload_model.user_ref),
+                conversation_id=claimed.conversation_id,
+                question=context.question,
+                article_hash=context.article_content_hash,
+            )
+            if cached is not None:
+                return await self._finish_outcome(
+                    claimed,
+                    outcome=cached,
+                    metered=_MeteredModel(self._deps.model),
+                    context=context,
+                    run_intent=cached.run_intent,
+                    apply_readiness=False,
+                )
             if self._deps.article_only:
                 require_article_request(context)
                 if self._deps.retriever is None:
@@ -974,6 +998,14 @@ class ExecutionWorker:
                     "aborted_cancel", "iptal sinyali; terminal 'cancelled' B7'ye ait"
                 ) from None
             # Kalıcı yürütme hatası: terminal failed (guard'lı; iş hâlâ bizimse).
+            if error.code in {AgentErrorCode.BUDGET_EXHAUSTED, AgentErrorCode.TIMEOUT}:
+                started = getattr(self, "_readiness_started", time.monotonic())
+                self._readiness().metrics.observe_run(
+                    latency_seconds=max(0.0, time.monotonic() - started),
+                    input_tokens=0,
+                    output_tokens=0,
+                    loop_cut=True,
+                )
             return await self._fail_now(
                 claimed, error_code=error.code, error_message=error.message,
                 run_intent=route_state["intent"],
@@ -1381,9 +1413,21 @@ class ExecutionWorker:
         metered: _MeteredModel,
         context: ExecutionContext | None = None,
         run_intent: RunIntent | None = None,
+        apply_readiness: bool = True,
     ) -> CycleResult:
         """Domain sonucunu run sürümünün transport terminaline çevirip guard'la yazar."""
 
+        if apply_readiness:
+            started = getattr(self, "_readiness_started", time.monotonic())
+            outcome = await self._readiness().finish(
+                user_ref=str(claimed.payload.get("user_ref") or claimed.conversation_id),
+                conversation_id=claimed.conversation_id,
+                question=context.question if context is not None else "",
+                article_hash=context.article_content_hash if context is not None else None,
+                outcome=outcome,
+                latency_seconds=max(0.0, time.monotonic() - started),
+                loop_cut=False,
+            )
         run_id = claimed.run_id
         profile_run = (
             claimed.wire_version >= WIRE_VERSION_V2
@@ -1658,6 +1702,9 @@ class ExecutionWorker:
                 f"yürütme bağlamı kurulamadı: {first['msg']}",
                 port="worker",
             ) from None
+
+    def _readiness(self) -> Any:
+        return self._deps.readiness or default_gate()
 
     def _terminal_envelope(
         self,

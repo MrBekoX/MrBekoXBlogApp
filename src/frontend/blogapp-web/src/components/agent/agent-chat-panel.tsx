@@ -37,6 +37,7 @@ import type {
   AgentRunCitation,
   AgentRunStatus,
 } from '@/types/agent';
+import { AgentApproval } from './agent-approval';
 import { AgentChatMarkdown } from './agent-chat-markdown';
 import { AgentStepsPanel } from './agent-steps';
 
@@ -245,14 +246,17 @@ function AgentChatSession({
                 <UserBubble text={turn.question || turn.status?.question || ''} label={t.youLabel} />
                 <AssistantBubble label={t.agentLabel}>
                   {isLatest ? (
-                    <AgentStepsPanel
-                      steps={steps}
-                      runActive={runActive}
-                      lang={lang}
-                      open={stepsOpen}
-                      onToggle={toggleSteps}
-                      now={nowTick}
-                    />
+                    <>
+                      <AgentStepsPanel
+                        steps={steps}
+                        runActive={runActive}
+                        lang={lang}
+                        open={stepsOpen}
+                        onToggle={toggleSteps}
+                        now={nowTick}
+                      />
+                      <AgentApproval steps={replaySteps} />
+                    </>
                   ) : null}
 
                   {/* Canlı yanıtın yerini terminalde TurnResult alır. */}

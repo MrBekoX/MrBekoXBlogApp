@@ -46,6 +46,7 @@ from env_file import env_float
 from ..errors import AgentErrorCode, PortError
 from ..models import ArticleSnapshot
 from ..ports import ContentRepository
+from ..readiness.security import assert_configured_egress
 
 __all__ = [
     "ContentRepositorySettings",
@@ -159,6 +160,7 @@ class HttpContentRepository(ContentRepository):
         url = self._settings.base_url.rstrip("/") + _CONTENT_PATH_TEMPLATE.format(
             article_id=quote(str(article_id), safe="")
         )
+        assert_configured_egress(url)
         timeout = httpx.Timeout(
             connect=self._settings.timeout_seconds,
             read=self._settings.timeout_seconds,

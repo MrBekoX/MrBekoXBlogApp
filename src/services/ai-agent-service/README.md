@@ -164,6 +164,38 @@ Running these commands starts real services and can make billable provider
 requests once jobs arrive. Provider quality and EC2 memory capacity require live
 validation after deployment credentials are supplied.
 
+## Production readiness
+
+The worker admits each job through `agent_core.readiness` before model or tool
+work. That gate applies the hard budget already on `BudgetPolicy` (iterations,
+tokens, wall clock), a sliding request and token window for the user, the
+client IP when it is present, and the process, plus a daily token ceiling.
+`AGENT_READINESS_STORE=postgres` shares the window across workers
+(migration `0010`). Provider 429/5xx responses trip a per-client circuit
+breaker; `AGENT_LLM_FAILOVER_MODEL` sends the same request to a secondary
+model after a jittered pause. Exact repeated questions can reuse a stored
+outcome when `AGENT_QUERY_CACHE=exact`, scoped to the tenant, article hash,
+and prompt version.
+
+User text, tool parameters, and tool output are scanned as untrusted data.
+Approved tools are the pinned `search_web`, `read_source`, `extract_text`,
+and `assess_source` schemas. Write actions such as sending content wait for
+the raw parameter digest, and the API event detail for `agent.action.proposed`
+carries those parameters rather than the agent summary. Answers are filtered
+for secrets, stack traces, and echoed system prompts. Audit rows are masked
+and expire from export after `AGENT_AUDIT_TTL_SECONDS` (30 days unless set).
+`AGENT_KILL_SWITCH=revoke` or a JSON file at `AGENT_KILL_SWITCH_PATH` stops
+new runs, switches to suggestion-only, or disables one tool. `AGENT_EGRESS_HOSTS`
+limits outbound model and content hosts when set. The broker user must be a
+dedicated account (`agent_svc`), not `guest` or `admin`. The container runs
+as uid 1001 with a read-only root filesystem.
+
+`python -c "from agent_core.readiness.observe import render_dashboard, Metrics; print(render_dashboard(Metrics()))"`
+prints the in-process SLA snapshot. OpenTelemetry spans `invoke_agent`,
+`chat`, `execute_tool`, and `embeddings` keep the `gen_ai.*` attributes.
+`tests/readiness/golden_cases.json` pins the prompt and tool-schema hashes
+and the offline injection and DLP cases.
+
 ## Internal interfaces
 
 `prepare_and_route`, `execute_plan`, and `resume` are the worker's core entry

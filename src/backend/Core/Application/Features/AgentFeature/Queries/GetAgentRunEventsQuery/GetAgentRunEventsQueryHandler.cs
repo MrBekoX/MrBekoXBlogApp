@@ -189,7 +189,12 @@ public sealed class GetAgentRunEventsQueryHandler(
         else
         {
             // Terminal + action.proposed: messageType son ekinden türet (sözleşme).
+            // Onay olayında mesaj (agent özeti) taşınmaz; detail yalnız ham parametrelerdir.
             kind = DeriveSuffixKind(row.MessageType);
+            if (kind == "action_proposed")
+            {
+                detail = AgentApprovalParameters.FromPayload(row.PayloadJson);
+            }
         }
 
         if (suppressAllBodies || (suppressDeltaBodies && kind == "generation_delta"))

@@ -32,6 +32,8 @@ RUN python -m pip install --only-binary=:all: --require-hashes -r requirements.l
 
 COPY src/content/author-profile /srv/content/author-profile
 
+# Unprivileged service identity. Compose runs the container read-only with
+# dropped capabilities; only the checkpoint volume and /tmp are writable.
 RUN addgroup -g 1001 agent && adduser -D -H -u 1001 -G agent -s /sbin/nologin agent \
     && mkdir -p /srv/ai-agent-service/.agent_checkpoints \
     && chown -R agent:agent /srv

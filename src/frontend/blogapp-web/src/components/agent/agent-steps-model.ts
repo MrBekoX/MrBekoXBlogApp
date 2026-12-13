@@ -232,6 +232,25 @@ export function summarizeDetail(
     .filter((entry) => entry.value.length > 0);
 }
 
+const APPROVAL_SUMMARY_KEYS = new Set(['summary', 'özet', 'message']);
+
+/** Onay ekranı agent özetini değil, çalışacak ham parametreleri gösterir. */
+export function approvalParameters(
+  steps: Array<Pick<AgentStepVM, 'kind' | 'detail' | 'message'>>,
+): Array<{ key: string; value: string }> {
+  const rows: Array<{ key: string; value: string }> = [];
+  for (const step of steps) {
+    if (step.kind !== 'action_proposed' || !step.detail) continue;
+    for (const [key, value] of Object.entries(step.detail)) {
+      if (APPROVAL_SUMMARY_KEYS.has(key.toLocaleLowerCase('tr-TR'))) continue;
+      const trimmed = value.trim();
+      if (!trimmed) continue;
+      rows.push({ key, value: trimmed });
+    }
+  }
+  return rows;
+}
+
 /** Bir adımın sabit (yerleşmiş) süresi: eşli tamamlama adımı = start→completed
  * occurredAt farkı; diğer adımlar = kendi zamanından SONRAKİ adımın zamanına
  * kadar geçen gerçek pencere (iki gerçek olay zaman damgası arası; tahmin YOK).

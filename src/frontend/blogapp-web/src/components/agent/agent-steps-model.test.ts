@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import type { AgentRunEvent } from '@/types/agent';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { AgentApproval } from './agent-approval';
 import {
+  approvalParameters,
   buildAgentSteps,
   deriveEventKind,
   foldDeltaText,
@@ -10,6 +14,7 @@ import {
   settledStepDurationMs,
   summarizeDetail,
 } from './agent-steps-model';
+import type { AgentStepVM } from './agent-steps-model';
 
 function event(partial: Partial<AgentRunEvent> & { eventSequence: number }): AgentRunEvent {
   return {
@@ -202,6 +207,29 @@ describe('yardımcılar', () => {
     expect(lines).toHaveLength(2); // boş değer elenir
     expect(lines[0].key).toBe('query used');
     expect(lines[1].value.length).toBeLessThanOrEqual(140);
+  });
+
+  it('onay ekranı agent özetini değil ham parametreleri gösterir', () => {
+    const rows = approvalParameters([
+      {
+        kind: 'action_proposed',
+        message: 'Agent özeti — bunu gösterme',
+        detail: { Amaç: 'yazı', summary: 'gizle', Özet: 'gizle' },
+      },
+    ]);
+    expect(rows).toEqual([{ key: 'Amaç', value: 'yazı' }]);
+    const html = renderToStaticMarkup(createElement(AgentApproval, {
+      steps: [{
+        sequence: 1,
+        kind: 'action_proposed',
+        occurredAt: '2026-01-01T00:00:00Z',
+        message: 'Agent özeti — bunu gösterme',
+        detail: { Amaç: 'yazı', Kapsam: 'bir bölüm' },
+      }] as AgentStepVM[],
+    }));
+    expect(html).toContain('yazı');
+    expect(html).toContain('bir bölüm');
+    expect(html).not.toContain('Agent özeti');
   });
 
   it('settledStepDurationMs sonraki adım yoksa null döner (canlı elapsed alanına bırakır)', () => {

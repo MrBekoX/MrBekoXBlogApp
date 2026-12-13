@@ -39,6 +39,9 @@ from agent_core.budget.postgres import PostgresBudgetStore  # noqa: E402
 from agent_core.budget.content_embedding import (  # noqa: E402
     ContentEmbeddingLimits, PostgresContentEmbeddingBudget, content_embedding_scope,
 )
+from agent_core.readiness.gate import build_readiness  # noqa: E402
+from agent_core.readiness.resilience import FailoverModelProvider  # noqa: E402
+from agent_core.readiness.security import assert_dedicated_identity  # noqa: E402
 from agent_core.telemetry import configure_telemetry  # noqa: E402
 from agent_core.profile import (  # noqa: E402
     CanonicalProfileRepository,
@@ -86,7 +89,14 @@ logger = logging.getLogger("service_main")
 def resolve_model(environ: dict[str, str] | None = None) -> Any:
     """Create the configured real model provider; missing settings fail startup."""
 
-    provider = build_model_provider_from_env(environ)
+    env = os.environ if environ is None else environ
+    provider = build_model_provider_from_env(env)
+    failover = env.get("AGENT_LLM_FAILOVER_MODEL", "").strip()
+    if failover:
+        secondary_env = dict(env)
+        secondary_env["AGENT_LLM_MODEL"] = failover
+        secondary_env["AGENT_LLM_FAILOVER_MODEL"] = ""
+        provider = FailoverModelProvider(provider, build_model_provider_from_env(secondary_env))
     logger.info("model provider: configured remote streaming API")
     return provider
 
@@ -250,6 +260,13 @@ async def _compose_components(
     await pool.fetch(f'SELECT scope_id,token_limit,request_limit FROM "{db_settings.schema}".content_embedding_budgets LIMIT 0')
     await pool.fetch(f'SELECT reservation_id,status,actual_amount FROM "{db_settings.schema}".content_embedding_reservations LIMIT 0')
     await pool.fetch(f'SELECT run_id,checkpoint_id,payload,fencing_token,version FROM "{db_settings.schema}".job_checkpoints LIMIT 0')
+    await pool.fetch(
+        f'SELECT scope_key,bucket_start,requests,tokens FROM "{db_settings.schema}".readiness_counters LIMIT 0'
+    )
+    await pool.fetch(
+        f'SELECT sequence,prev_hash,record_hash,body FROM "{db_settings.schema}".readiness_audit LIMIT 0'
+    )
+    assert_dedicated_identity(broker.username)
     content_embedding_limits = ContentEmbeddingLimits.from_env(env)
 
     def content_budget(snapshot):
@@ -280,6 +297,7 @@ async def _compose_components(
             inner, pool, run_id, fence, schema=db_settings.schema,
         ),
         article_only=True,
+        readiness=build_readiness(pool, db_settings.schema, env),
         budget_factory=lambda context, fence: PostgresBudgetStore(
             pool, article_run_budget_policy(context.budget_profile),
             context.run_id, fence, schema=db_settings.schema),

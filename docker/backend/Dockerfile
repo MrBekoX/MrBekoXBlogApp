@@ -38,9 +38,10 @@ RUN bash /tmp/build-apng-ffmpeg.sh /opt/blogapp-ffmpeg
 FROM mcr.microsoft.com/dotnet/aspnet:10.0.16-noble@sha256:e4f02c02f087efd118ac2d279306df7ef2c686945dd9e42e53a5666564830cd7 AS runtime
 WORKDIR /app
 
-# Install health check dependencies
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    curl zlib1g \
+# Install health check deps and apply Ubuntu security updates (glibc CVE-2026-136270).
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends curl zlib1g \
+    && apt-get upgrade -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # Create non-root user for security

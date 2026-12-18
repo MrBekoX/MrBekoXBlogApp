@@ -24,7 +24,7 @@ const RENDERER_SCRIPT = String.raw`
     if (typeof data.chart !== 'string' || data.chart.length > 500000 || !['dark', 'default'].includes(data.theme)) return;
     started = true;
     try {
-      mermaid.initialize({ startOnLoad: false, securityLevel: 'strict', suppressErrorRendering: true, theme: data.theme });
+      mermaid.initialize({ startOnLoad: false, securityLevel: 'strict', htmlLabels: false, suppressErrorRendering: true, theme: data.theme });
       await mermaid.parse(data.chart);
       const result = await mermaid.render('isolated-diagram', data.chart);
       parent.postMessage({ type: 'mermaid:result', token, svg: result.svg }, '*');

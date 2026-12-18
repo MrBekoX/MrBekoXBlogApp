@@ -22,6 +22,12 @@ public class RefreshTokenConfiguration : IEntityTypeConfiguration<RefreshToken>
         builder.Property(r => r.CreatedByIp)
             .HasMaxLength(50);
 
+        builder.Property(r => r.CreatedByUserAgent)
+            .HasMaxLength(512);
+
+        builder.Property(r => r.CreatedByLocation)
+            .HasMaxLength(120);
+
         builder.Property(r => r.RevokedByIp)
             .HasMaxLength(50);
 

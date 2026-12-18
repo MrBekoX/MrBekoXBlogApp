@@ -41,7 +41,9 @@ public static class AuthEndpoints
                 {
                     Email = dto.Email,
                     Password = dto.Password,
-                    IpAddress = ipAddress
+                    IpAddress = ipAddress,
+                    UserAgent = ClientRequestMetadata.GetUserAgent(context),
+                    CountryCode = ClientRequestMetadata.GetCountryCode(context)
                 }
             }, cancellationToken);
 
@@ -89,7 +91,9 @@ public static class AuthEndpoints
                     ConfirmPassword = dto.ConfirmPassword,
                     FirstName = dto.FirstName,
                     LastName = dto.LastName,
-                    IpAddress = ipAddress
+                    IpAddress = ipAddress,
+                    UserAgent = ClientRequestMetadata.GetUserAgent(context),
+                    CountryCode = ClientRequestMetadata.GetCountryCode(context)
                 },
                 OperationId = context.Request.Headers["Idempotency-Key"].FirstOrDefault() ?? string.Empty
             }, cancellationToken);
@@ -128,6 +132,8 @@ public static class AuthEndpoints
         {
             var refreshToken = context.Request.Cookies["refreshToken"];
             var ipAddress = CookieHelper.GetIpAddress(context);
+            var userAgent = ClientRequestMetadata.GetUserAgent(context);
+            var countryCode = ClientRequestMetadata.GetCountryCode(context);
             var isProduction = !environment.IsDevelopment();
 
             if (string.IsNullOrEmpty(refreshToken))
@@ -141,7 +147,9 @@ public static class AuthEndpoints
                 RefreshTokenCommandRequestDto = new RefreshTokenCommandDto
                 {
                     RefreshToken = refreshToken,
-                    IpAddress = ipAddress
+                    IpAddress = ipAddress,
+                    UserAgent = userAgent,
+                    CountryCode = countryCode
                 },
                 OperationId = context.Request.Headers["Idempotency-Key"].FirstOrDefault() ?? string.Empty,
                 CustomRequestHash = IdempotencyEndpointHelper.CreateHeaderOnlyRequestHash(
@@ -263,6 +271,25 @@ public static class AuthEndpoints
         .ValidateAntiforgery()
         .WithName("UpdateAccountProfile")
         .Produces<ApiResponse<AccountProfileDto>>(200);
+
+        group.MapGet("/me/sessions", async (
+            IMediator mediator,
+            ICurrentUserService currentUserService,
+            HttpContext context,
+            CancellationToken cancellationToken) =>
+        {
+            context.Response.Headers.CacheControl = "no-store";
+            if (currentUserService.UserId is not { } userId)
+                return Results.Unauthorized();
+
+            var currentRefreshToken = context.Request.Cookies["refreshToken"];
+            return (await mediator.Send(new GetAuthSessionsQuery(userId, currentRefreshToken), cancellationToken)).ToHttpResult();
+        })
+        .RequireAuthorization()
+        .WithName("GetAuthSessions")
+        .WithDescription("List active sign-in sessions for the current account")
+        .Produces<ApiResponse<IReadOnlyList<AuthSessionDto>>>(200)
+        .Produces(401);
 
         // PUT /api/v1/auth/change-password
         group.MapPut("/change-password", async (

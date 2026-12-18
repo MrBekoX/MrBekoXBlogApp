@@ -7,6 +7,7 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Separator } from '@/components/ui/separator';
 import { AccountProfileForm } from '@/components/admin/account-profile-form';
+import { AuthSessionsCard } from '@/components/admin/auth-sessions-card';
 import { Shield, Bell, Palette } from 'lucide-react';
 
 export default function SettingsPage() {
@@ -21,6 +22,7 @@ export default function SettingsPage() {
 
       <div className="grid gap-6">
         {accountId && <AccountProfileForm key={accountId} accountId={accountId} />}
+        {accountId && <AuthSessionsCard key={`sessions-${accountId}`} />}
 
         {/* Güvenlik Ayarları */}
         <Card>

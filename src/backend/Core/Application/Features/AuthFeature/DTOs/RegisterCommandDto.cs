@@ -9,5 +9,7 @@ public record RegisterCommandDto
     public string? FirstName { get; init; }
     public string? LastName { get; init; }
     public string? IpAddress { get; init; }
+    public string? UserAgent { get; init; }
+    public string? CountryCode { get; init; }
 }
 

@@ -35,4 +35,8 @@ describe('isolated Mermaid document delivery', () => {
     expect(() => mermaidRendererDocument('bad"', '12.1.0')).toThrow();
     expect(() => mermaidRendererDocument(NONCE, '12.1.0"')).toThrow();
   });
+
+  it('disables HTML labels so flowchart nodes prefer SVG text over foreignObject', () => {
+    expect(mermaidRendererDocument(NONCE, '12.1.0')).toContain('htmlLabels: false');
+  });
 });

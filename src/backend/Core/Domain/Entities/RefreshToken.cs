@@ -11,6 +11,10 @@ public class RefreshToken : BaseEntity
     public DateTime ExpiresAt { get; set; }
     public DateTime CreatedAt { get; set; }
     public string? CreatedByIp { get; set; }
+    /// <summary>Raw User-Agent captured at session creation.</summary>
+    public string? CreatedByUserAgent { get; set; }
+    /// <summary>Human-readable location (country + IP) captured at session creation.</summary>
+    public string? CreatedByLocation { get; set; }
     public DateTime? RevokedAt { get; set; }
     public string? RevokedByIp { get; set; }
     public string? ReplacedByToken { get; set; }

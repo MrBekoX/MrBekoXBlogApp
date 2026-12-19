@@ -5,6 +5,7 @@ using BlogApp.Core.Application.Common.Interfaces.Services;
 using BlogApp.Core.Application.Common.Models;
 using BlogApp.Core.Application.Features.AuthFeature.DTOs;
 using BlogApp.Core.Application.Features.AuthFeature.Rules;
+using BlogApp.Core.Application.Features.AuthFeature.Services;
 using BlogApp.Core.Domain.Entities;
 using BlogApp.Core.Domain.Enums;
 using MediatR;
@@ -60,7 +61,9 @@ public class RegisterCommandHandler(
             UserId = user.Id,
             ExpiresAt = DateTime.UtcNow.AddDays(7),
             CreatedAt = DateTime.UtcNow,
-            CreatedByIp = dto.IpAddress
+            CreatedByIp = dto.IpAddress,
+            CreatedByUserAgent = AuthSessionMetadata.NormalizeUserAgent(dto.UserAgent),
+            CreatedByLocation = AuthSessionMetadata.BuildLocationLabel(dto.IpAddress, dto.CountryCode)
         };
 
         await unitOfWork.RefreshTokensWrite.AddAsync(refreshTokenEntity, cancellationToken);

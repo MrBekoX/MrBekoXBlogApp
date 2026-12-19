@@ -2,6 +2,7 @@
 
 import * as React from 'react';
 import { useTheme } from 'next-themes';
+import { mermaidSvgHostDocument } from '@/components/mermaid-svg-host';
 
 function newChannelToken(): string {
   return [...crypto.getRandomValues(new Uint8Array(16))].map((byte) => byte.toString(16).padStart(2, '0')).join('');
@@ -29,13 +30,19 @@ function MermaidRenderer({ chart, theme }: { chart: string; theme: 'dark' | 'def
   React.useEffect(() => {
     const token = newChannelToken();
     let timeout: ReturnType<typeof setTimeout>;
+    let finished = false;
     const finish = () => {
+      if (finished) return;
+      finished = true;
       clearTimeout(timeout);
       window.removeEventListener('message', receive);
       setChannel(null); // Release the heavy renderer immediately after each result.
     };
     const receive = (event: MessageEvent) => {
-      if (event.source !== frame.current?.contentWindow || !event.data || event.data.token !== token) return;
+      // Accept token-matched messages from the renderer frame. Prefer source
+      // matching when the ref is ready; ignore other frames with the same token.
+      if (!event.data || event.data.token !== token) return;
+      if (frame.current?.contentWindow && event.source !== frame.current.contentWindow) return;
       if (event.data.type === 'mermaid:ready') {
         frame.current?.contentWindow?.postMessage({ type: 'mermaid:render', token, chart, theme }, '*');
       } else if (event.data.type === 'mermaid:result') {
@@ -54,18 +61,69 @@ function MermaidRenderer({ chart, theme }: { chart: string; theme: 'dark' | 'def
       setChannel(token);
       timeout = setTimeout(() => { setError('Diyagram çizimi zaman aşımına uğradı.'); setSvg(null); finish(); }, 30000);
     }, 300);
-    return () => { clearTimeout(debounce); clearTimeout(timeout); window.removeEventListener('message', receive); };
+    return () => { finished = true; clearTimeout(debounce); clearTimeout(timeout); window.removeEventListener('message', receive); };
   }, [chart, theme]);
 
   return (
     <>
       {channel && <iframe key={channel} ref={frame} src={'/mermaid-renderer#' + channel} sandbox="allow-scripts" referrerPolicy="no-referrer" title="Yalıtılmış diyagram çizicisi" aria-hidden tabIndex={-1} className="pointer-events-none absolute h-px w-px border-0 opacity-0" />}
       {error ? <p role="status" className="text-sm text-destructive">Mermaid diyagramı çizilemedi. {error}</p>
-          : svg ? <div role="img" aria-label="Mermaid diyagramı" data-mermaid-rendered="true">
-            {/* SVG image context cannot execute chart scripts or affect parent styles. */}
-            {/* eslint-disable-next-line @next/next/no-img-element */}
-            <img src={'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg)} alt="Mermaid diyagramı" className="h-auto max-w-full" />
-          </div> : <div className="h-24 animate-pulse rounded-md bg-muted" aria-hidden />}
+          : svg ? <MermaidSvgDisplay svg={svg} />
+            : <div className="h-24 animate-pulse rounded-md bg-muted" aria-hidden />}
     </>
+  );
+}
+
+/** Displays Mermaid SVG in a scriptless frame so foreignObject labels paint. */
+function MermaidSvgDisplay({ svg }: { svg: string }) {
+  const frame = React.useRef<HTMLIFrameElement>(null);
+  const [height, setHeight] = React.useState(160);
+
+  const host = React.useMemo(() => {
+    try {
+      // srcDoc stays same-origin under allow-same-origin and avoids blob: frame-src CSP gaps.
+      return mermaidSvgHostDocument(svg);
+    } catch {
+      return null;
+    }
+  }, [svg]);
+
+  React.useEffect(() => {
+    const node = frame.current;
+    if (!node || !host) return;
+
+    const onLoad = () => {
+      try {
+        const root = node.contentDocument?.querySelector('svg') ?? node.contentDocument?.body;
+        const measured = root ? Math.ceil(root.getBoundingClientRect().height) : 0;
+        if (measured > 0) setHeight(measured);
+      } catch {
+        // Measurement is best-effort; the diagram still paints inside the frame.
+      }
+    };
+
+    node.addEventListener('load', onLoad);
+    // srcDoc may already be loaded when the effect runs after first paint.
+    if (node.contentDocument?.readyState === 'complete') onLoad();
+    return () => node.removeEventListener('load', onLoad);
+  }, [host]);
+
+  if (!host) {
+    return <p role="status" className="text-sm text-destructive">Mermaid diyagramı çizilemedi. Geçersiz diyagram çıktısı.</p>;
+  }
+
+  return (
+    <iframe
+      ref={frame}
+      srcDoc={host}
+      // Scripts stay off; same-origin lets us measure SVG height after paint.
+      sandbox="allow-same-origin"
+      title="Mermaid diyagramı"
+      role="img"
+      aria-label="Mermaid diyagramı"
+      data-mermaid-rendered="true"
+      className="w-full border-0 bg-transparent"
+      style={{ height }}
+    />
   );
 }

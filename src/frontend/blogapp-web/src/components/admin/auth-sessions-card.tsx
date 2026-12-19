@@ -36,10 +36,14 @@ export function AuthSessionsCard() {
   const [retry, setRetry] = useState(0);
   const [loading, setLoading] = useState(true);
 
-  useEffect(() => {
-    const controller = new AbortController();
+  const reload = () => {
     setLoading(true);
     setError(null);
+    setRetry((value) => value + 1);
+  };
+
+  useEffect(() => {
+    const controller = new AbortController();
     void apiClient
       .get<ApiResponse<AuthSession[]>>(SESSIONS_PATH, { signal: controller.signal })
       .then(({ data }) => {
@@ -49,6 +53,7 @@ export function AuthSessionsCard() {
           setSessions(null);
           return;
         }
+        setError(null);
         setSessions(data.data);
       })
       .catch((err: unknown) => {
@@ -75,7 +80,7 @@ export function AuthSessionsCard() {
             type="button"
             variant="outline"
             size="sm"
-            onClick={() => setRetry((value) => value + 1)}
+            onClick={reload}
             disabled={loading}
           >
             <RefreshCw className={`mr-2 h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
@@ -94,7 +99,7 @@ export function AuthSessionsCard() {
         {error ? (
           <div className="space-y-2">
             <p className="text-sm text-destructive" role="alert">{error}</p>
-            <Button type="button" variant="outline" size="sm" onClick={() => setRetry((value) => value + 1)}>
+            <Button type="button" variant="outline" size="sm" onClick={reload}>
               Tekrar dene
             </Button>
           </div>

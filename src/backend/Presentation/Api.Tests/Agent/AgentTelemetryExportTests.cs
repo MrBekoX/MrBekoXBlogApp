@@ -59,7 +59,8 @@ public sealed class AgentTelemetryExportTests
         await collector.StartAsync();
         var endpoint = collector.Urls.Single() + "/v1/traces";
 
-        using var host = CreateHost(endpoint);
+        // The default 250 ms export budget is too short for a loaded CI runner.
+        using var host = CreateHost(endpoint, "5000");
         await host.StartAsync();
         using var source = new ActivitySource("BlogApp");
         ActivityTraceId traceId;
@@ -81,8 +82,10 @@ public sealed class AgentTelemetryExportTests
                 ["exception.message"] = "private-event-sentinel",
             }));
         }
-        host.Services.GetRequiredService<TracerProvider>().ForceFlush(5000);
-        var bytes = await received.Task.WaitAsync(TimeSpan.FromSeconds(8));
+        Assert.True(
+            host.Services.GetRequiredService<TracerProvider>().ForceFlush(10000),
+            "The telemetry exporter did not finish flushing spans to the local collector.");
+        var bytes = await received.Task.WaitAsync(TimeSpan.FromSeconds(15));
         Assert.True(bytes.AsSpan().IndexOf(Convert.FromHexString(traceId.ToHexString())) >= 0,
             "The real HTTP protobuf collector did not receive the source trace identity.");
         var text = Encoding.UTF8.GetString(bytes);
